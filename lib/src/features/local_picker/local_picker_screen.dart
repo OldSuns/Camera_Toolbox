@@ -849,12 +849,16 @@ class ImageViewerDialog extends StatefulWidget {
 
 class _ImageViewerDialogState extends State<ImageViewerDialog> {
   final FocusNode _focusNode = FocusNode();
+  final TransformationController _transformation = TransformationController();
   late final PageController _pageController;
+  late final LocalPickerProvider _provider;
+  String? _fullResolutionPath;
 
   @override
   void initState() {
     super.initState();
     final provider = context.read<LocalPickerProvider>();
+    _provider = provider;
     _pageController = PageController(initialPage: provider.currentImageIndex);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) {
@@ -870,6 +874,12 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
   void dispose() {
     _focusNode.dispose();
     _pageController.dispose();
+    _transformation.dispose();
+    final fullResolutionPath = _fullResolutionPath;
+    if (fullResolutionPath != null) {
+      unawaited(FileImage(File(fullResolutionPath)).evict());
+    }
+    unawaited(_provider.releaseViewerImages());
     super.dispose();
   }
 
@@ -937,17 +947,34 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
               controller: _pageController,
               itemCount: itemCount,
               onPageChanged: (index) {
+                _transformation.value = Matrix4.identity();
+                final previous = _fullResolutionPath;
+                if (previous != null) {
+                  setState(() => _fullResolutionPath = null);
+                  unawaited(FileImage(File(previous)).evict());
+                }
                 provider.setCurrentImageIndex(index);
                 provider.preloadAdjacentImages(context);
               },
               itemBuilder: (context, index) {
                 final entry = provider.filteredImageEntries[index];
+                final isCurrent = index == provider.currentImageIndex;
                 return RepaintBoundary(
                   child: InteractiveViewer(
+                    transformationController: isCurrent
+                        ? _transformation
+                        : null,
                     panEnabled: true,
                     boundaryMargin: const EdgeInsets.all(20),
                     minScale: 0.5,
                     maxScale: 3,
+                    onInteractionUpdate: (_) {
+                      if (isCurrent &&
+                          _transformation.value.getMaxScaleOnAxis() > 1.25 &&
+                          _fullResolutionPath != entry.path) {
+                        setState(() => _fullResolutionPath = entry.path);
+                      }
+                    },
                     child: _buildImage(provider, entry.path),
                   ),
                 );
@@ -1014,7 +1041,9 @@ class _ImageViewerDialogState extends State<ImageViewerDialog> {
   }
 
   Widget _buildImage(LocalPickerProvider provider, String imagePath) {
-    final imageProvider = provider.getImageProvider(imagePath);
+    final imageProvider = _fullResolutionPath == imagePath
+        ? FileImage(File(imagePath))
+        : provider.getImageProvider(imagePath);
     return Image(
       image: imageProvider,
       fit: BoxFit.contain,

@@ -250,7 +250,7 @@ class _QuickSplitScreenState extends State<QuickSplitScreen> {
     if (!_canStartProcessing()) return;
 
     final conflictAction = await _showConflictDialog();
-    if (conflictAction == null) return;
+    if (conflictAction == null || !mounted || _isProcessing) return;
 
     setState(() {
       _isProcessing = true;
@@ -263,17 +263,40 @@ class _QuickSplitScreenState extends State<QuickSplitScreen> {
     _cancelRequested = false;
     final receivePort = ReceivePort();
     _receivePort = receivePort;
-    final isolate = await Isolate.spawn(_processingIsolate, {
-      'sendPort': receivePort.sendPort,
-      'jpgDirectory': _jpgDirectory!,
-      'rawDirectory': _rawDirectory!,
-      'outputDirectory': _outputDirectory!,
-      'conflictAction': conflictAction,
-    });
-    _workerIsolate = isolate;
+    try {
+      final isolate = await Isolate.spawn(
+        _processingIsolate,
+        {
+          'sendPort': receivePort.sendPort,
+          'jpgDirectory': _jpgDirectory!,
+          'rawDirectory': _rawDirectory!,
+          'outputDirectory': _outputDirectory!,
+          'conflictAction': conflictAction,
+        },
+        onError: receivePort.sendPort,
+        onExit: receivePort.sendPort,
+      );
+      if (!mounted) {
+        isolate.kill(priority: Isolate.immediate);
+        return;
+      }
+      _workerIsolate = isolate;
+    } catch (error) {
+      _disposeWorker();
+      if (mounted) {
+        setState(() => _isProcessing = false);
+        _showErrorDialog('处理失败', error.toString());
+      }
+      return;
+    }
 
     receivePort.listen((data) {
       if (data is! Map) {
+        _disposeWorker();
+        if (mounted) {
+          setState(() => _isProcessing = false);
+          _showErrorDialog('处理失败', '文件处理进程意外退出');
+        }
         return;
       }
 

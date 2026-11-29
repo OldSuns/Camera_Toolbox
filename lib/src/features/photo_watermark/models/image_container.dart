@@ -2,6 +2,8 @@ import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:exif_reader/exif_reader.dart';
 import 'package:path/path.dart' as path;
+import 'package:random_access_source/random_access_source.dart';
+import '../../../shared/services/image_source.dart';
 import 'watermark_config.dart';
 
 /// 图像容器，管理原始图像、EXIF信息和水印图像
@@ -38,8 +40,10 @@ class ImageContainer {
     required this.sourceFile,
     required this.originalImage,
     required this.exifData,
-  }) : originalWidth = originalImage.width,
-       originalHeight = originalImage.height,
+    int? width,
+    int? height,
+  }) : originalWidth = width ?? originalImage.width,
+       originalHeight = height ?? originalImage.height,
        model = _extractExifValue(exifData, 'Model', 'Unknown'),
        make = _extractExifValue(exifData, 'Make', 'Unknown'),
        lensModel = _extractLensModel(exifData),
@@ -225,7 +229,8 @@ class ImageContainer {
 
   /// 释放资源
   void dispose() {
-    _watermarkImage?.dispose();
+    if (!identical(_watermarkImage, originalImage)) _watermarkImage?.dispose();
+    originalImage.dispose();
   }
 
   // 静态辅助方法
@@ -654,22 +659,29 @@ class ImageContainer {
   }
 
   /// 从文件创建图像容器
-  static Future<ImageContainer> fromFile(File file) async {
-    // 读取文件字节
-    final bytes = await file.readAsBytes();
-
-    // 读取EXIF信息
-    final exif = await readExifFromBytes(bytes);
-
-    // 解码图像
-    final codec = await ui.instantiateImageCodec(bytes);
-    final frame = await codec.getNextFrame();
-    final image = frame.image;
-
-    return ImageContainer(
-      sourceFile: file,
-      originalImage: image,
-      exifData: exif.tags,
+  static Future<ImageContainer> fromFile(File file, {int? maxDimension}) async {
+    final source = await FileRASource.loadFile(file);
+    final Map<String, IfdTag> tags;
+    try {
+      tags = (await readExifFromSource(source)).tags;
+    } finally {
+      await source.close();
+    }
+    final decoded = await decodeImageFile(
+      file.path,
+      maxDimension: maxDimension,
     );
+    try {
+      return ImageContainer(
+        sourceFile: file,
+        originalImage: decoded.image,
+        exifData: tags,
+        width: decoded.width,
+        height: decoded.height,
+      );
+    } catch (_) {
+      decoded.image.dispose();
+      rethrow;
+    }
   }
 }

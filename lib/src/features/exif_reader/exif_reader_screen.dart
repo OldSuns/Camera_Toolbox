@@ -1,5 +1,4 @@
 import 'dart:io';
-import 'dart:ui' as ui;
 
 import 'package:exif_reader/exif_reader.dart' as exif_reader;
 import 'package:flutter/material.dart';
@@ -9,6 +8,7 @@ import 'package:path/path.dart' as p;
 import 'exif_data.dart';
 import 'exif_service.dart';
 import '../../shared/services/image_picker_service.dart';
+import '../../shared/services/image_source.dart';
 import '../../shared/widgets/feature_page_layout.dart';
 import 'exif_display.dart';
 
@@ -629,12 +629,7 @@ class _ExifReaderScreenState extends State<ExifReaderScreen> {
     }
 
     try {
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
-      final size = Size(image.width.toDouble(), image.height.toDouble());
-      image.dispose();
-      return size;
+      return await imageBytesSize(bytes);
     } catch (_) {
       return null;
     }
@@ -642,25 +637,7 @@ class _ExifReaderScreenState extends State<ExifReaderScreen> {
 
   Future<Size?> _decodeFileImageSize(File file) async {
     try {
-      final bytes = await file.readAsBytes();
-      return _decodeImageSize(bytes);
-    } catch (_) {
-      return null;
-    }
-  }
-
-  Future<Size?> _decodeImageSize(Uint8List bytes) async {
-    if (bytes.isEmpty) {
-      return null;
-    }
-
-    try {
-      final codec = await ui.instantiateImageCodec(bytes);
-      final frame = await codec.getNextFrame();
-      final image = frame.image;
-      final size = Size(image.width.toDouble(), image.height.toDouble());
-      image.dispose();
-      return size;
+      return await imageFileSize(file.path);
     } catch (_) {
       return null;
     }

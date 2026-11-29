@@ -15,6 +15,7 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import '../../shared/utils/conflict_action.dart';
+import '../../shared/services/file_output.dart';
 import '../exif_reader/exif_data.dart';
 import '../exif_reader/exif_service.dart';
 import 'local_picker_models.dart';
@@ -76,9 +77,9 @@ class _ThumbnailRequest {
 class _ThumbnailResult {
   final String requestKey;
   final Uint8List bytes;
-  final String cacheKey;
+  final String cachePath;
 
-  const _ThumbnailResult(this.requestKey, this.bytes, this.cacheKey);
+  const _ThumbnailResult(this.requestKey, this.bytes, this.cachePath);
 }
 
 enum _ThumbnailRequestPriority { immediate, visible }
@@ -131,20 +132,14 @@ Future<void> _processSingleThumbnail(
 
     final thumbnail = img.copyResize(
       image,
-      width: message.targetDimension,
+      width: image.width >= image.height ? message.targetDimension : null,
+      height: image.height > image.width ? message.targetDimension : null,
       interpolation: img.Interpolation.nearest,
     );
     final jpgBytes = Uint8List.fromList(img.encodeJpg(thumbnail, quality: 70));
 
-    final cacheFile = File(message.cachePath);
-    await cacheFile.parent.create(recursive: true);
-    unawaited(cacheFile.writeAsBytes(jpgBytes));
     sendPort.send(
-      _ThumbnailResult(
-        message.requestKey,
-        jpgBytes,
-        p.basename(cacheFile.path),
-      ),
+      _ThumbnailResult(message.requestKey, jpgBytes, message.cachePath),
     );
   } catch (error) {
     debugPrint('Error in thumbnail isolate for ${message.path}: $error');
@@ -163,7 +158,7 @@ class LocalPickerProvider with ChangeNotifier {
   }) : _pageSize = pageSize,
        _cacheDirectoryProvider =
            cacheDirectoryProvider ?? getApplicationCacheDirectory,
-       _exifReader = exifReader ?? ExifService.readExifFromFile,
+       _exifReader = exifReader ?? ExifService.readMetadata,
        _thumbnailDiskReader =
            thumbnailDiskReader ?? _defaultThumbnailDiskReader,
        _isolateCountOverride = isolateCountOverride,
@@ -225,6 +220,9 @@ class LocalPickerProvider with ChangeNotifier {
   Map<String, LocalImageMetadata> get metadataCache =>
       Map.unmodifiable(_metadataCache);
   final Set<String> _pendingMetadataPaths = {};
+  final Queue<Completer<void>> _metadataWaiters = Queue();
+  int _activeMetadataReads = 0;
+  int _directoryGeneration = 0;
   Set<String> get pendingMetadataPaths =>
       Set.unmodifiable(_pendingMetadataPaths);
 
@@ -283,8 +281,11 @@ class LocalPickerProvider with ChangeNotifier {
     );
   }
 
-  Map<String, Uint8List> get thumbnailCache => _thumbnailCache;
+  Map<String, Uint8List> get thumbnailCache =>
+      UnmodifiableMapView(_thumbnailCache);
   final Map<String, Uint8List> _thumbnailCache = {};
+  static const _maxThumbnailBytes = 24 * 1024 * 1024;
+  int _thumbnailBytes = 0;
   Directory? _cacheDir;
   final Set<String> _diskCacheIndex = {};
   final Set<String> _pendingDiskReads = {};
@@ -292,7 +293,7 @@ class LocalPickerProvider with ChangeNotifier {
   int _cacheMissCount = 0;
   int _diskReadCount = 0;
 
-  final Map<String, FileImage> _imageProviderCache = {};
+  final Map<String, ImageProvider<Object>> _imageProviderCache = {};
   final List<String> _imageProviderKeys = [];
   final Set<String> _preloadedImagePaths = {};
   final int _maxImageProviderCacheSize = 10;
@@ -311,8 +312,11 @@ class LocalPickerProvider with ChangeNotifier {
   final Set<String> _failedThumbnailPaths = {};
   int _nextThumbnailRequestSequence = 0;
   bool _isolatesInitialized = false;
+  Future<void>? _workerInitialization;
+  final _pendingCacheWrites = <Future<void>>{};
   int _workerGeneration = 0;
   Timer? _thumbnailNotifyTimer;
+  Timer? _idleWorkerTimer;
   bool _disposed = false;
 
   void _initCpuBasedSettings() {
@@ -349,8 +353,12 @@ class LocalPickerProvider with ChangeNotifier {
   }
 
   String _getCacheKeyForPath(String imagePath, int targetDimension) {
+    final entry = _entriesByPath[imagePath];
+    final modified = entry?.lastModified.microsecondsSinceEpoch;
     final hash = md5
-        .convert(utf8.encode('$imagePath|$targetDimension'))
+        .convert(
+          utf8.encode('$imagePath|$modified|${entry?.size}|$targetDimension'),
+        )
         .toString();
     return '${hash}_$targetDimension.jpg';
   }
@@ -380,69 +388,121 @@ class LocalPickerProvider with ChangeNotifier {
     return normalizeThumbnailDimension((_thumbnailSize * 1.5).round());
   }
 
-  Future<void> ensureIsolatesInitialized() async {
-    if (_isolatesInitialized) {
+  Future<void> ensureIsolatesInitialized() {
+    if (_disposed || _isolatesInitialized) return Future.value();
+    return _workerInitialization ??= _startThumbnailWorkers(_workerGeneration);
+  }
+
+  Future<void> _startThumbnailWorkers(int generation) async {
+    try {
+      for (var index = 0; index < _isolateCount; index++) {
+        final receivePort = ReceivePort();
+
+        _receivePorts.add(receivePort);
+        _isolates.add(null);
+        _sendPorts.add(null);
+
+        final isolate = await Isolate.spawn(
+          _thumbnailGenerator,
+          receivePort.sendPort,
+        );
+        if (_disposed ||
+            generation != _workerGeneration ||
+            index >= _isolates.length) {
+          receivePort.close();
+          isolate.kill(priority: Isolate.immediate);
+          return;
+        }
+        _isolates[index] = isolate;
+
+        receivePort.listen((dynamic message) async {
+          if (message is SendPort) {
+            _sendPorts[index] = message;
+            _enqueueIdleIsolate(index);
+            _processNextRequest();
+            return;
+          }
+
+          if (message is! _ThumbnailResult) {
+            return;
+          }
+
+          if (message.bytes.isNotEmpty) {
+            final write = _writeThumbnailCache(message, generation);
+            _pendingCacheWrites.add(write);
+            try {
+              await write;
+            } finally {
+              _pendingCacheWrites.remove(write);
+            }
+          }
+          if (_disposed || generation != _workerGeneration) return;
+
+          if (_processingCount > 0) {
+            _processingCount--;
+          }
+          _enqueueIdleIsolate(index);
+          _pendingGeneration.remove(message.requestKey);
+          _queuedGeneration.remove(message.requestKey);
+          if (message.requestKey.isNotEmpty) {
+            if (message.bytes.isNotEmpty) {
+              _failedThumbnailPaths.remove(message.requestKey);
+              _storeThumbnail(message.requestKey, message.bytes);
+            } else {
+              _failedThumbnailPaths.add(message.requestKey);
+            }
+          }
+          _processNextRequest();
+          _scheduleThumbnailNotify();
+          _scheduleIdleWorkerCleanup();
+        });
+      }
+
+      if (!_disposed && generation == _workerGeneration) {
+        _isolatesInitialized = true;
+      }
+    } catch (error) {
+      if (_disposed || generation != _workerGeneration) return;
+      _requestQueue.clear();
+      _queuedGeneration.clear();
+      _pendingGeneration.clear();
+      _processingCount = 0;
+      _resetThumbnailWorkers();
+      _emitUserMessage('缩略图工作进程初始化失败: $error');
+    } finally {
+      if (generation == _workerGeneration) _workerInitialization = null;
+    }
+  }
+
+  Future<void> _writeThumbnailCache(
+    _ThumbnailResult result,
+    int generation,
+  ) async {
+    try {
+      await withStagedOutput(result.cachePath, (staged, destination) async {
+        await staged.writeAsBytes(result.bytes);
+        if (_disposed || generation != _workerGeneration) return;
+        await moveFile(staged.path, destination.path, overwrite: true);
+        if (!_disposed && generation == _workerGeneration) {
+          _diskCacheIndex.add(p.basename(result.cachePath));
+        }
+      });
+    } on FileSystemException catch (error) {
+      debugPrint('Error writing thumbnail cache: $error');
+    }
+  }
+
+  void _scheduleIdleWorkerCleanup() {
+    _idleWorkerTimer?.cancel();
+    if (_processingCount != 0 ||
+        _requestQueue.isNotEmpty ||
+        !_isolatesInitialized) {
       return;
     }
-
-    final generation = _workerGeneration;
-    for (var index = 0; index < _isolateCount; index++) {
-      final receivePort = ReceivePort();
-
-      _receivePorts.add(receivePort);
-      _isolates.add(null);
-      _sendPorts.add(null);
-
-      final isolate = await Isolate.spawn(
-        _thumbnailGenerator,
-        receivePort.sendPort,
-      );
-      if (_disposed ||
-          generation != _workerGeneration ||
-          index >= _isolates.length) {
-        receivePort.close();
-        isolate.kill(priority: Isolate.immediate);
-        return;
-      }
-      _isolates[index] = isolate;
-
-      receivePort.listen((dynamic message) {
-        if (message is SendPort) {
-          _sendPorts[index] = message;
-          _enqueueIdleIsolate(index);
-          _processNextRequest();
-          return;
-        }
-
-        if (message is! _ThumbnailResult) {
-          return;
-        }
-
-        if (_processingCount > 0) {
-          _processingCount--;
-        }
-        _enqueueIdleIsolate(index);
-        _pendingGeneration.remove(message.requestKey);
-        _queuedGeneration.remove(message.requestKey);
-        if (message.requestKey.isNotEmpty) {
-          if (message.bytes.isNotEmpty) {
-            _failedThumbnailPaths.remove(message.requestKey);
-            _thumbnailCache[message.requestKey] = message.bytes;
-            if (message.cacheKey.isNotEmpty) {
-              _diskCacheIndex.add(message.cacheKey);
-            }
-          } else {
-            _failedThumbnailPaths.add(message.requestKey);
-          }
-        }
-        _processNextRequest();
-        _scheduleThumbnailNotify();
-      });
-    }
-
-    if (!_disposed && generation == _workerGeneration) {
-      _isolatesInitialized = true;
-    }
+    _idleWorkerTimer = Timer(
+      const Duration(seconds: 30),
+      _resetThumbnailWorkers,
+    );
   }
 
   @override
@@ -461,16 +521,20 @@ class LocalPickerProvider with ChangeNotifier {
   }
 
   Future<void> loadDirectory(String directoryPath) async {
+    if (_isExporting || _disposed) return;
+    final generation = ++_directoryGeneration;
     _isLoading = true;
     notifyListeners();
 
     try {
       await _resetSessionState(clearDirectory: false);
+      if (_disposed || generation != _directoryGeneration) return;
       _currentDirectory = directoryPath;
       final entries = await _scanDirectory(
         directoryPath,
         recursive: _scanScope == FolderScanScope.recursive,
       );
+      if (_disposed || generation != _directoryGeneration) return;
       _allImageEntries
         ..clear()
         ..addAll(entries);
@@ -480,10 +544,14 @@ class LocalPickerProvider with ChangeNotifier {
       _rebuildAndWarmVisibleEntries(resetVisible: true);
     } catch (error) {
       debugPrint('Error loading local picker directory: $error');
-      _emitUserMessage('加载目录失败: $error');
+      if (generation == _directoryGeneration) {
+        _emitUserMessage('加载目录失败: $error');
+      }
     } finally {
-      _isLoading = false;
-      notifyListeners();
+      if (!_disposed && generation == _directoryGeneration) {
+        _isLoading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -524,16 +592,18 @@ class LocalPickerProvider with ChangeNotifier {
       _currentDirectory = null;
     }
     await clearMemoryCache(notify: false);
-    _resetThumbnailWorkers();
   }
 
   void _resetThumbnailWorkers() {
     _workerGeneration++;
     _disposeThumbnailWorkers();
     _isolatesInitialized = false;
+    _workerInitialization = null;
   }
 
   void _disposeThumbnailWorkers() {
+    _idleWorkerTimer?.cancel();
+    _idleWorkerTimer = null;
     _thumbnailNotifyTimer?.cancel();
     _thumbnailNotifyTimer = null;
     for (final receivePort in _receivePorts) {
@@ -695,6 +765,7 @@ class LocalPickerProvider with ChangeNotifier {
     _thumbnailNotifyTimer?.cancel();
     _thumbnailNotifyTimer = null;
     _thumbnailCache.clear();
+    _thumbnailBytes = 0;
     _requestQueue.clear();
     _pendingDiskReads.clear();
     _pendingGeneration.clear();
@@ -702,7 +773,14 @@ class LocalPickerProvider with ChangeNotifier {
     _failedThumbnailPaths.clear();
     _nextThumbnailRequestSequence = 0;
     _processingCount = 0;
+    _resetThumbnailWorkers();
+    await Future.wait(_pendingCacheWrites.toList());
+    await releaseViewerImages();
 
+    if (notify && !_disposed) notifyListeners();
+  }
+
+  Future<void> releaseViewerImages() async {
     final providers = _imageProviderCache.values.toList(growable: false);
     _imageProviderCache.clear();
     _imageProviderKeys.clear();
@@ -711,14 +789,11 @@ class LocalPickerProvider with ChangeNotifier {
     for (final provider in providers) {
       await provider.evict();
     }
-
-    if (notify) {
-      notifyListeners();
-    }
   }
 
   Future<void> ensureMetadataLoaded(String imagePath) async {
-    if (!_showCaptureInfo ||
+    if (_disposed ||
+        !_showCaptureInfo ||
         _metadataCache.containsKey(imagePath) ||
         _pendingMetadataPaths.contains(imagePath)) {
       return;
@@ -730,24 +805,42 @@ class LocalPickerProvider with ChangeNotifier {
     }
 
     _pendingMetadataPaths.add(imagePath);
-    notifyListeners();
+    _scheduleThumbnailNotify();
+    final generation = _directoryGeneration;
+    if (_activeMetadataReads >= 4) {
+      final ready = Completer<void>();
+      _metadataWaiters.add(ready);
+      await ready.future;
+    } else {
+      _activeMetadataReads++;
+    }
 
     try {
+      if (_disposed ||
+          generation != _directoryGeneration ||
+          !_showCaptureInfo) {
+        return;
+      }
       final metadata = await _loadMetadataForEntry(entry);
-      if (_entriesByPath.containsKey(imagePath)) {
+      if (!_disposed && generation == _directoryGeneration) {
         _metadataCache[imagePath] = metadata;
       }
     } catch (error) {
       debugPrint('Failed to load metadata for $imagePath: $error');
-      if (_entriesByPath.containsKey(imagePath)) {
+      if (!_disposed && generation == _directoryGeneration) {
         _metadataCache[imagePath] = LocalImageMetadata.fallback(
           entry.lastModified,
         );
       }
     } finally {
-      _pendingMetadataPaths.remove(imagePath);
-      if (!_disposed) {
-        notifyListeners();
+      if (_metadataWaiters.isEmpty) {
+        _activeMetadataReads--;
+      } else {
+        _metadataWaiters.removeFirst().complete();
+      }
+      if (!_disposed && generation == _directoryGeneration) {
+        _pendingMetadataPaths.remove(imagePath);
+        _scheduleThumbnailNotify();
       }
     }
   }
@@ -827,7 +920,9 @@ class LocalPickerProvider with ChangeNotifier {
     final requestKey = _getThumbnailRequestKey(imagePath, normalizedDimension);
     if (_thumbnailCache.containsKey(requestKey)) {
       _cacheHitCount++;
-      return _thumbnailCache[requestKey];
+      final cached = _thumbnailCache.remove(requestKey)!;
+      _thumbnailCache[requestKey] = cached;
+      return cached;
     }
 
     if (_pendingDiskReads.contains(requestKey)) {
@@ -884,10 +979,13 @@ class LocalPickerProvider with ChangeNotifier {
     }
 
     final cacheFile = _getCacheFileForPath(imagePath, targetDimension);
+    final generation = _workerGeneration;
     _pendingDiskReads.add(requestKey);
     _diskReadCount++;
     try {
-      if (!await cacheFile.exists()) {
+      final exists = await cacheFile.exists();
+      if (_disposed || generation != _workerGeneration) return;
+      if (!exists) {
         _diskCacheIndex.remove(_getCacheKeyForPath(imagePath, targetDimension));
         _cacheMissCount++;
         _queueThumbnailGeneration(
@@ -899,6 +997,7 @@ class LocalPickerProvider with ChangeNotifier {
       }
 
       final bytes = await _thumbnailDiskReader(cacheFile);
+      if (_disposed || generation != _workerGeneration) return;
       if (bytes.isEmpty) {
         _diskCacheIndex.remove(_getCacheKeyForPath(imagePath, targetDimension));
         try {
@@ -913,11 +1012,12 @@ class LocalPickerProvider with ChangeNotifier {
         return;
       }
 
-      _thumbnailCache[requestKey] = bytes;
+      _storeThumbnail(requestKey, bytes);
       _failedThumbnailPaths.remove(requestKey);
       _cacheHitCount++;
       _scheduleThumbnailNotify();
     } catch (error) {
+      if (_disposed || generation != _workerGeneration) return;
       debugPrint('Error reading thumbnail cache for $imagePath: $error');
       _diskCacheIndex.remove(_getCacheKeyForPath(imagePath, targetDimension));
       try {
@@ -928,7 +1028,7 @@ class LocalPickerProvider with ChangeNotifier {
       _cacheMissCount++;
       _queueThumbnailGeneration(imagePath, targetDimension, priority: priority);
     } finally {
-      _pendingDiskReads.remove(requestKey);
+      if (generation == _workerGeneration) _pendingDiskReads.remove(requestKey);
     }
   }
 
@@ -971,9 +1071,12 @@ class LocalPickerProvider with ChangeNotifier {
   }
 
   void _processNextRequest() {
-    if (_requestQueue.isEmpty || _processingCount >= _maxConcurrent) {
+    if (_disposed ||
+        _requestQueue.isEmpty ||
+        _processingCount >= _maxConcurrent) {
       return;
     }
+    _idleWorkerTimer?.cancel();
 
     if (!_isolatesInitialized) {
       unawaited(ensureIsolatesInitialized().then((_) => _processNextRequest()));
@@ -1134,7 +1237,20 @@ class LocalPickerProvider with ChangeNotifier {
     });
   }
 
-  FileImage getImageProvider(String imagePath) {
+  void _storeThumbnail(String key, Uint8List bytes) {
+    _thumbnailBytes -= _thumbnailCache.remove(key)?.lengthInBytes ?? 0;
+    if (bytes.lengthInBytes > _maxThumbnailBytes) return;
+    while (_thumbnailCache.isNotEmpty &&
+        _thumbnailBytes + bytes.lengthInBytes > _maxThumbnailBytes) {
+      _thumbnailBytes -= _thumbnailCache
+          .remove(_thumbnailCache.keys.first)!
+          .lengthInBytes;
+    }
+    _thumbnailCache[key] = bytes;
+    _thumbnailBytes += bytes.lengthInBytes;
+  }
+
+  ImageProvider<Object> getImageProvider(String imagePath) {
     final cached = _imageProviderCache[imagePath];
     if (cached != null) {
       _imageProviderKeys.remove(imagePath);
@@ -1142,11 +1258,17 @@ class LocalPickerProvider with ChangeNotifier {
       return cached;
     }
 
-    final provider = FileImage(File(imagePath));
+    final provider = ResizeImage(
+      FileImage(File(imagePath)),
+      width: 1920,
+      height: 1920,
+      policy: ResizeImagePolicy.fit,
+    );
     while (_imageProviderKeys.length >= _maxImageProviderCacheSize) {
       final oldestPath = _imageProviderKeys.removeAt(0);
       _preloadedImagePaths.remove(oldestPath);
-      _imageProviderCache.remove(oldestPath);
+      final oldest = _imageProviderCache.remove(oldestPath);
+      if (oldest != null) unawaited(oldest.evict());
     }
     _imageProviderCache[imagePath] = provider;
     _imageProviderKeys.add(imagePath);
@@ -1211,6 +1333,7 @@ class LocalPickerProvider with ChangeNotifier {
         .toList(growable: false);
     final targetDirectory = Directory(options.targetDirectory);
     final existingFileNames = <String>{};
+    final producedFileNames = <String>{};
 
     var exportedImageCount = 0;
     var exportedRawCount = 0;
@@ -1225,9 +1348,7 @@ class LocalPickerProvider with ChangeNotifier {
       }
 
       await for (final entity in targetDirectory.list(recursive: false)) {
-        if (entity is File) {
-          existingFileNames.add(p.basename(entity.path));
-        }
+        existingFileNames.add(_outputNameKey(p.basename(entity.path)));
       }
 
       for (var index = 0; index < selectedEntries.length; index++) {
@@ -1258,15 +1379,37 @@ class LocalPickerProvider with ChangeNotifier {
                     : p.join(options.targetDirectory, desiredRawFileName))
               : p.join(options.targetDirectory, resolved.rawFileName!);
 
+          if (options.conflictAction == ConflictAction.overwrite &&
+              (producedFileNames.contains(
+                    _outputNameKey(p.basename(imageTargetPath)),
+                  ) ||
+                  (options.includeRaw &&
+                      rawTargetPath != null &&
+                      producedFileNames.contains(
+                        _outputNameKey(p.basename(rawTargetPath)),
+                      )))) {
+            skippedCount += options.includeRaw && entry.rawPath != null ? 2 : 1;
+            issues.add(
+              LocalPickerExportIssue(
+                sourcePath: entry.path,
+                targetPath: imageTargetPath,
+                message: '本批次已有同名输出。可使用自动重命名策略保留两份文件。',
+              ),
+            );
+            _exportProgress = (index + 1) / selectedEntries.length;
+            notifyListeners();
+            continue;
+          }
+
           final imageSelfOverwrite =
               options.conflictAction == ConflictAction.overwrite &&
-              _isSamePath(entry.path, imageTargetPath);
+              await isSameFile(entry.path, imageTargetPath);
           final rawSelfOverwrite =
               options.includeRaw &&
               entry.rawPath != null &&
               rawTargetPath != null &&
               options.conflictAction == ConflictAction.overwrite &&
-              _isSamePath(entry.rawPath!, rawTargetPath);
+              await isSameFile(entry.rawPath!, rawTargetPath);
 
           if (imageSelfOverwrite || rawSelfOverwrite) {
             skippedCount += options.includeRaw && entry.rawPath != null ? 2 : 1;
@@ -1321,7 +1464,8 @@ class LocalPickerProvider with ChangeNotifier {
             targetPath: imageTargetPath,
             action: options.conflictAction,
           );
-          existingFileNames.add(resolved.imageFileName!);
+          existingFileNames.add(_outputNameKey(resolved.imageFileName!));
+          producedFileNames.add(_outputNameKey(resolved.imageFileName!));
           exportedImageCount++;
           itemRenamed = resolved.wasRenamed;
 
@@ -1342,7 +1486,8 @@ class LocalPickerProvider with ChangeNotifier {
                 targetPath: rawTargetPath!,
                 action: options.conflictAction,
               );
-              existingFileNames.add(resolved.rawFileName!);
+              existingFileNames.add(_outputNameKey(resolved.rawFileName!));
+              producedFileNames.add(_outputNameKey(resolved.rawFileName!));
               exportedRawCount++;
             }
           }
@@ -1409,11 +1554,13 @@ class LocalPickerProvider with ChangeNotifier {
           wasRenamed: false,
         );
       case ConflictAction.skip:
-        final imageExists = existingFileNames.contains(desiredImageFileName);
+        final imageExists = existingFileNames.contains(
+          _outputNameKey(desiredImageFileName),
+        );
         final rawExists =
             options.includeRaw &&
             desiredRawFileName != null &&
-            existingFileNames.contains(desiredRawFileName);
+            existingFileNames.contains(_outputNameKey(desiredRawFileName));
         final skipPair = options.includeRaw && desiredRawFileName != null
             ? imageExists || rawExists
             : imageExists;
@@ -1442,11 +1589,11 @@ class LocalPickerProvider with ChangeNotifier {
               ? null
               : '$imageBase$suffix$rawExtension';
           final imageConflict = existingFileNames.contains(
-            candidateImageFileName,
+            _outputNameKey(candidateImageFileName),
           );
           final rawConflict =
               candidateRawFileName != null &&
-              existingFileNames.contains(candidateRawFileName);
+              existingFileNames.contains(_outputNameKey(candidateRawFileName));
           if (!imageConflict && !rawConflict) {
             return _ResolvedExportName(
               imageFileName: candidateImageFileName,
@@ -1464,23 +1611,21 @@ class LocalPickerProvider with ChangeNotifier {
     required String targetPath,
     required ConflictAction action,
   }) async {
-    if (_isSamePath(sourcePath, targetPath)) {
+    if (await isSameFile(sourcePath, targetPath)) {
       throw StateError('源文件与目标路径相同，已阻止覆盖原文件');
     }
-    final targetFile = File(targetPath);
-    if (action == ConflictAction.overwrite && await targetFile.exists()) {
-      await targetFile.delete();
-    }
-    await File(sourcePath).copy(targetPath);
+    await withStagedOutput(targetPath, (staged, destination) async {
+      await File(sourcePath).copy(staged.path);
+      await moveFile(
+        staged.path,
+        destination.path,
+        overwrite: action == ConflictAction.overwrite,
+      );
+    });
   }
 
-  bool _isSamePath(String firstPath, String secondPath) {
-    final first = p.normalize(firstPath);
-    final second = p.normalize(secondPath);
-    return Platform.isWindows
-        ? first.toLowerCase() == second.toLowerCase()
-        : first == second;
-  }
+  String _outputNameKey(String name) =>
+      Platform.isWindows || Platform.isMacOS ? name.toLowerCase() : name;
 
   Future<List<LocalImageEntry>> _scanDirectory(
     String directoryPath, {

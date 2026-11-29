@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:flutter/foundation.dart';
 import 'package:exif_reader/exif_reader.dart' as exif_reader;
@@ -13,7 +14,8 @@ import 'exif_translator.dart';
 /// [filePath] 是要解析的图片文件的路径。
 /// 这个函数包含了所有的文件 I/O 和 CPU 密集型解析工作，
 /// 从而避免阻塞 UI 线程。
-Future<ExifData> _parseExifDataInIsolate(String filePath) async {
+Future<ExifData> _parseExifDataInIsolate((String, bool) request) async {
+  final (filePath, includePreview) = request;
   try {
     final file = File(filePath);
     if (!await file.exists()) {
@@ -22,25 +24,11 @@ Future<ExifData> _parseExifDataInIsolate(String filePath) async {
 
     late exif_reader.ExifData exif;
 
-    // CR3 需要随机访问源读取，4.x 版本已移除 readExifFromFile。
-    if (filePath.toLowerCase().endsWith('.cr3')) {
-      final source = await FileRASource.loadFile(file);
-      try {
-        exif = await exif_reader.readExifFromSource(source);
-      } finally {
-        await source.close();
-      }
-    } else {
-      const int readLimit = 256 * 1024; // 256KB
-      final fileBytes = await file
-          .openRead(0, readLimit)
-          .expand((bytes) => bytes)
-          .toList();
-      exif = await exif_reader.readExifFromBytes(Uint8List.fromList(fileBytes));
-      if (exif.tags.isEmpty) {
-        final fullBytes = await file.readAsBytes();
-        exif = await exif_reader.readExifFromBytes(fullBytes);
-      }
+    final source = await FileRASource.loadFile(file);
+    try {
+      exif = await exif_reader.readExifFromSource(source);
+    } finally {
+      await source.close();
     }
 
     final data = exif.tags;
@@ -49,11 +37,13 @@ Future<ExifData> _parseExifDataInIsolate(String filePath) async {
     }
 
     // 获取缩略图；CR3 在 tags 中拿不到时，回退到文件内嵌 JPEG 扫描。
-    final thumbnailBytes = ExifService._resolveThumbnailBytes(
-      file: file,
-      imagePath: filePath,
-      data: data,
-    );
+    final thumbnailBytes = includePreview
+        ? await ExifService._resolveThumbnailBytes(
+            file: file,
+            imagePath: filePath,
+            data: data,
+          )
+        : null;
 
     // 过滤掉不需要的标签
     final filteredData = ExifService._filterExifData(data);
@@ -64,7 +54,7 @@ Future<ExifData> _parseExifDataInIsolate(String filePath) async {
     );
 
     return ExifData(
-      rawData: Map<String, dynamic>.from(data),
+      rawData: includePreview ? Map<String, dynamic>.from(data) : const {},
       translatedData: translatedData,
       imagePath: filePath,
       thumbnailBytes: thumbnailBytes,
@@ -81,14 +71,17 @@ Future<ExifData> _parseExifDataInIsolate(String filePath) async {
 class ExifService {
   /// 从文件路径读取EXIF信息，此操作将在一个独立的 Isolate 中执行以避免UI卡顿。
   static Future<ExifData> readExifFromFile(String filePath) async {
-    return await compute(_parseExifDataInIsolate, filePath);
+    return compute(_parseExifDataInIsolate, (filePath, true));
   }
 
-  static Uint8List? _resolveThumbnailBytes({
+  static Future<ExifData> readMetadata(String filePath) =>
+      compute(_parseExifDataInIsolate, (filePath, false));
+
+  static Future<Uint8List?> _resolveThumbnailBytes({
     required File file,
     required String imagePath,
     required Map<String, exif_reader.IfdTag> data,
-  }) {
+  }) async {
     final fromTags = _extractThumbnailBytes(data);
     if (fromTags != null && fromTags.isNotEmpty) {
       return fromTags;
@@ -98,7 +91,7 @@ class ExifService {
       return null;
     }
 
-    return _extractCr3EmbeddedPreview(file);
+    return await _extractCr3EmbeddedPreview(file);
   }
 
   /// 从EXIF数据中安全地提取预览图字节
@@ -156,76 +149,58 @@ class ExifService {
     return filePath.toLowerCase().endsWith('.cr3');
   }
 
-  static Uint8List? _extractCr3EmbeddedPreview(File file) {
+  static Future<Uint8List?> _extractCr3EmbeddedPreview(File file) async {
     try {
-      final fileBytes = file.readAsBytesSync();
-      return _extractEmbeddedJpegPreview(fileBytes);
+      return await _scanEmbeddedJpeg(file.openRead());
     } catch (_) {
       return null;
     }
   }
 
-  static Uint8List? _extractEmbeddedJpegPreview(Uint8List bytes) {
-    _EmbeddedJpegCandidate? bestCandidate;
-    var searchStart = 0;
-
-    while (true) {
-      final jpegStart = _findJpegStart(bytes, searchStart);
-      if (jpegStart == -1) {
-        break;
-      }
-
-      final jpegEnd = _findJpegEnd(bytes, jpegStart + 3);
-      if (jpegEnd == -1) {
-        break;
-      }
-
-      final candidateView = Uint8List.sublistView(
-        bytes,
-        jpegStart,
-        jpegEnd + 2,
-      );
-      final decoded = img.decodeImage(candidateView);
-      if (decoded != null) {
-        final candidate = _EmbeddedJpegCandidate(
-          bytes: Uint8List.fromList(candidateView),
-          width: decoded.width,
-          height: decoded.height,
-        );
-        if (candidate.isBetterThan(bestCandidate)) {
-          bestCandidate = candidate;
+  static Future<Uint8List?> _scanEmbeddedJpeg(Stream<List<int>> chunks) async {
+    Uint8List? best;
+    var bestArea = 0;
+    final scanner = _EmbeddedJpegScanner();
+    await for (final chunk in chunks) {
+      for (final byte in chunk) {
+        final bytes = scanner.addByte(byte);
+        if (bytes == null) continue;
+        final area = _validatedPreviewArea(bytes, bestArea, best?.length ?? 0);
+        if (area != null) {
+          best = bytes;
+          bestArea = area;
         }
       }
-
-      searchStart = jpegEnd + 2;
     }
-
-    return bestCandidate?.bytes;
+    return best;
   }
 
-  static int _findJpegStart(Uint8List bytes, int startIndex) {
-    for (var index = startIndex; index <= bytes.length - 3; index++) {
-      if (bytes[index] == 0xFF &&
-          bytes[index + 1] == 0xD8 &&
-          bytes[index + 2] == 0xFF) {
-        return index;
+  static int? _validatedPreviewArea(
+    Uint8List bytes,
+    int bestArea,
+    int bestLength,
+  ) {
+    try {
+      final decoder = img.JpegDecoder();
+      final info = decoder.startDecode(bytes);
+      if (info == null) return null;
+      final area = info.width * info.height;
+      if (area > 64 * 1024 * 1024 ||
+          area < bestArea ||
+          (area == bestArea && bytes.length <= bestLength)) {
+        return null;
       }
+      return decoder.decodeFrame(0) == null ? null : area;
+    } catch (_) {
+      return null;
     }
-    return -1;
-  }
-
-  static int _findJpegEnd(Uint8List bytes, int startIndex) {
-    for (var index = startIndex; index <= bytes.length - 2; index++) {
-      if (bytes[index] == 0xFF && bytes[index + 1] == 0xD9) {
-        return index;
-      }
-    }
-    return -1;
   }
 
   @visibleForTesting
-  static Uint8List? extractEmbeddedJpegPreviewForTesting(Uint8List bytes) {
-    return _extractEmbeddedJpegPreview(bytes);
+  static Future<Uint8List?> extractEmbeddedJpegPreviewForTesting(
+    Stream<List<int>> chunks,
+  ) {
+    return _scanEmbeddedJpeg(chunks);
   }
 
   /// 过滤EXIF数据，移除不需要的标签
@@ -524,26 +499,99 @@ class ExifService {
   }
 }
 
-class _EmbeddedJpegCandidate {
-  final Uint8List bytes;
-  final int width;
-  final int height;
+enum _JpegScanState {
+  search,
+  prefix,
+  marker,
+  lengthHigh,
+  lengthLow,
+  payload,
+  scan,
+}
 
-  const _EmbeddedJpegCandidate({
-    required this.bytes,
-    required this.width,
-    required this.height,
-  });
+class _EmbeddedJpegScanner {
+  static const _maxBytes = 32 * 1024 * 1024;
 
-  int get pixelArea => width * height;
+  _JpegScanState _state = _JpegScanState.search;
+  BytesBuilder? _candidate;
+  bool _previousWasPrefix = false;
+  bool _inScan = false;
+  bool _hasScan = false;
+  int _segmentMarker = 0;
+  int _remaining = 0;
 
-  bool isBetterThan(_EmbeddedJpegCandidate? other) {
-    if (other == null) {
-      return true;
+  Uint8List? addByte(int byte) {
+    final followsPrefix = _previousWasPrefix;
+    _previousWasPrefix = byte == 0xff;
+    final candidate = _candidate;
+    if (candidate != null && candidate.length == _maxBytes) _reset();
+    _candidate?.addByte(byte);
+
+    switch (_state) {
+      case _JpegScanState.search:
+        if (followsPrefix && byte == 0xd8) _start();
+      case _JpegScanState.prefix:
+        if (byte == 0xff) {
+          _state = _JpegScanState.marker;
+        } else if (followsPrefix && byte == 0xd8) {
+          _start();
+        } else {
+          _reset();
+        }
+      case _JpegScanState.marker:
+        if (byte == 0xff) break;
+        if (byte == 0xd8) {
+          _start();
+        } else if (byte == 0xd9) {
+          final bytes = _hasScan ? _candidate!.takeBytes() : null;
+          _reset();
+          return bytes;
+        } else if (_inScan && (byte == 0 || (byte >= 0xd0 && byte <= 0xd7))) {
+          _state = _JpegScanState.scan;
+        } else if (byte >= 0xc0 &&
+            byte < 0xff &&
+            (byte < 0xd0 || byte > 0xd9)) {
+          _segmentMarker = byte;
+          _state = _JpegScanState.lengthHigh;
+        } else {
+          _reset();
+        }
+      case _JpegScanState.lengthHigh:
+        _remaining = byte << 8;
+        _state = _JpegScanState.lengthLow;
+      case _JpegScanState.lengthLow:
+        _remaining += byte - 2;
+        if (_remaining < 0) {
+          _reset();
+        } else if (_remaining == 0) {
+          _endSegment();
+        } else {
+          _state = _JpegScanState.payload;
+        }
+      case _JpegScanState.payload:
+        if (--_remaining == 0) _endSegment();
+      case _JpegScanState.scan:
+        if (byte == 0xff) _state = _JpegScanState.marker;
     }
-    if (pixelArea != other.pixelArea) {
-      return pixelArea > other.pixelArea;
-    }
-    return bytes.length > other.bytes.length;
+    return null;
+  }
+
+  void _start() {
+    _reset();
+    _candidate = BytesBuilder()..add(const [0xff, 0xd8]);
+    _state = _JpegScanState.prefix;
+  }
+
+  void _reset() {
+    _candidate = null;
+    _state = _JpegScanState.search;
+    _inScan = false;
+    _hasScan = false;
+  }
+
+  void _endSegment() {
+    _inScan = _segmentMarker == 0xda || (_inScan && _segmentMarker == 0xdc);
+    if (_inScan) _hasScan = true;
+    _state = _inScan ? _JpegScanState.scan : _JpegScanState.prefix;
   }
 }

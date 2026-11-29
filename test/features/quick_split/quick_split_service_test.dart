@@ -8,6 +8,35 @@ import 'package:oldsun_camera_toolbox/src/features/quick_split/quick_split_servi
 import 'package:oldsun_camera_toolbox/src/shared/utils/conflict_action.dart';
 
 void main() {
+  test('skip preserves an existing target and copies each RAW once', () async {
+    final sandbox = await Directory.systemTemp.createTemp('quick_split_skip_');
+    addTearDown(() => sandbox.delete(recursive: true));
+    final photos = await Directory(p.join(sandbox.path, 'photos')).create();
+    final raw = await Directory(p.join(sandbox.path, 'raw')).create();
+    final output = await Directory(p.join(sandbox.path, 'out')).create();
+    for (final name in ['photo.jpg', 'photo.jpeg', 'other.jpg']) {
+      await File(p.join(photos.path, name)).writeAsString('photo');
+    }
+    for (final name in ['photo.cr3', 'other.cr3']) {
+      await File(p.join(raw.path, name)).writeAsString('new raw');
+    }
+    final existing = await File(
+      p.join(output.path, Platform.isWindows ? 'OTHER.CR3' : 'other.cr3'),
+    ).writeAsString('existing raw');
+
+    final result = await QuickSplitService().processFiles(
+      imageDirectory: photos.path,
+      rawDirectory: raw.path,
+      outputDirectory: output.path,
+      conflictAction: ConflictAction.skip,
+      onProgress: (_, _) {},
+    );
+
+    expect(result.copiedCount, 1);
+    expect(result.skippedCount, 2);
+    expect(await existing.readAsString(), 'existing raw');
+  });
+
   test('cancel stops copy and removes partial output file', () async {
     final sandbox = await Directory.systemTemp.createTemp(
       'camera_toolbox_quick_split_test_',
@@ -29,6 +58,9 @@ void main() {
       p.join(rawDir.path, 'photo.cr3'),
     ).writeAsBytes(List<int>.filled(8 * 1024 * 1024, 7));
 
+    final existing = await File(
+      p.join(outputDir.path, 'photo.cr3'),
+    ).writeAsString('existing raw');
     final service = QuickSplitService(
       perChunkDelay: const Duration(milliseconds: 1),
     );
@@ -37,14 +69,15 @@ void main() {
       imageDirectory: imageDir.path,
       rawDirectory: rawDir.path,
       outputDirectory: outputDir.path,
-      conflictAction: ConflictAction.rename,
+      conflictAction: ConflictAction.overwrite,
       onProgress: (processed, total) {},
     );
 
     Future<void>.delayed(const Duration(milliseconds: 5), service.cancel);
 
     await expectLater(future, throwsA(isA<QuickSplitCancelledException>()));
-    expect(File(p.join(outputDir.path, 'photo.cr3')).existsSync(), isFalse);
+    expect(await existing.readAsString(), 'existing raw');
+    expect(await outputDir.list().length, 1);
   });
 
   test(

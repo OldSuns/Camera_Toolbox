@@ -5,6 +5,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../shared/widgets/feature_page_layout.dart';
+import '../../shared/widgets/batch_report.dart';
 import '../../shared/widgets/responsive_layout.dart';
 import 'photo_watermark_provider.dart';
 import 'widgets/watermark_preview.dart';
@@ -401,6 +402,7 @@ class _PhotoWatermarkActionPanel extends StatelessWidget {
             bool hasPreviewImage,
             bool isPreviewBusy,
             bool isSaving,
+            bool isProcessing,
             bool saveSucceeded,
             String? previewErrorMessage,
             String? saveErrorMessage,
@@ -412,6 +414,7 @@ class _PhotoWatermarkActionPanel extends StatelessWidget {
             hasPreviewImage: provider.previewImage != null,
             isPreviewBusy: provider.isPreviewBusy,
             isSaving: provider.isSavingCurrentImage,
+            isProcessing: provider.isProcessing,
             saveSucceeded: provider.hasSavedCurrentImage,
             previewErrorMessage: provider.previewErrorMessage,
             saveErrorMessage: provider.saveErrorMessage,
@@ -430,7 +433,7 @@ class _PhotoWatermarkActionPanel extends StatelessWidget {
             onPressed:
                 panelState.hasCurrentImage &&
                     panelState.needsPreviewGeneration &&
-                    !panelState.isPreviewBusy
+                    !panelState.isProcessing
                 ? provider.generatePreviewManually
                 : null,
             icon: panelState.isPreviewBusy
@@ -451,7 +454,7 @@ class _PhotoWatermarkActionPanel extends StatelessWidget {
             onPressed:
                 panelState.hasCurrentImage &&
                     panelState.hasPreviewImage &&
-                    !panelState.isSaving
+                    !panelState.isProcessing
                 ? provider.saveCurrentImage
                 : null,
             icon: panelState.isSaving
@@ -524,6 +527,7 @@ class _PhotoWatermarkBatchPanelHeader extends StatelessWidget {
             double overallProgress,
             ProcessingStatus batchStatus,
             String? batchErrorMessage,
+            bool isCancelling,
           })
         >((provider) {
           return (
@@ -534,6 +538,7 @@ class _PhotoWatermarkBatchPanelHeader extends StatelessWidget {
             overallProgress: provider.overallProgress,
             batchStatus: provider.batchStatus,
             batchErrorMessage: provider.batchErrorMessage,
+            isCancelling: provider.isBatchCancelling,
           );
         });
     final provider = context.read<PhotoWatermarkProvider>();
@@ -587,13 +592,17 @@ class _PhotoWatermarkBatchPanelHeader extends StatelessWidget {
             children: [
               Expanded(
                 child: OutlinedButton.icon(
-                  onPressed: headerState.taskCount > 0
+                  onPressed: headerState.isCancelling
+                      ? null
+                      : headerState.batchStatus == ProcessingStatus.processing
+                      ? provider.cancelBatchProcessing
+                      : headerState.taskCount > 0
                       ? provider.clearBatchTasks
                       : null,
                   icon: const Icon(Icons.clear_all, size: 20),
                   label: Text(
                     headerState.batchStatus == ProcessingStatus.processing
-                        ? '取消并清空'
+                        ? (headerState.isCancelling ? '正在取消' : '取消剩余任务')
                         : '清空',
                   ),
                   style: DesignTokens.secondaryButtonStyle.copyWith(
@@ -631,6 +640,39 @@ class _PhotoWatermarkBatchPanelHeader extends StatelessWidget {
               ),
             ],
           ),
+          if (headerState.batchStatus != ProcessingStatus.processing &&
+              (headerState.completedCount > 0 || headerState.failedCount > 0))
+            Wrap(
+              spacing: 8,
+              children: [
+                if (headerState.failedCount > 0)
+                  TextButton(
+                    onPressed: provider.retryFailed,
+                    child: const Text('重试失败项'),
+                  ),
+                TextButton(
+                  onPressed: () => saveBatchReport(
+                    context,
+                    'watermark-report.txt',
+                    provider.batchTasks.map(
+                      (task) => (
+                        input: task.file.path,
+                        status: switch (task.status) {
+                          ProcessingStatus.completed => '已保存',
+                          ProcessingStatus.error => '失败',
+                          _ => '未处理',
+                        },
+                        output: task.status == ProcessingStatus.completed
+                            ? task.outputPath
+                            : null,
+                        error: task.errorMessage,
+                      ),
+                    ),
+                  ),
+                  child: const Text('导出报告'),
+                ),
+              ],
+            ),
           if (headerState.batchErrorMessage != null) ...[
             const SizedBox(height: DesignTokens.spacing8),
             Text(

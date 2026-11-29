@@ -29,7 +29,6 @@ dependencies:
   url_launcher: ^6.3.2
   flutter_colorpicker: ^1.1.0
   gal: ^2.3.2
-  device_info_plus: ^11.5.0
   simple_native_image_compress: ^3.0.2
   data_table_2: ^2.6.0
   http: ^1.5.0
@@ -63,8 +62,20 @@ flutter_launcher_icons:
 flutter:
   uses-material-design: true
   assets:
-    - lib/data/logos/
-    - lib/data/fonts/
+    - lib/data/logos/DJI.jpg
+    - lib/data/logos/apple.png
+    - lib/data/logos/canon.png
+    - lib/data/logos/empty.png
+    - lib/data/logos/fujifilm.png
+    - lib/data/logos/hasselblad.png
+    - lib/data/logos/leica_logo.png
+    - lib/data/logos/nikon.png
+    - lib/data/logos/olympus_blue_gold.png
+    - lib/data/logos/panasonic.png
+    - lib/data/logos/pentax.png
+    - lib/data/logos/ricoh.png
+    - lib/data/logos/sony.png
+    - lib/data/logos/xmage.png
   fonts:
     - family: AlibabaPuHuiTi-Light
       fonts:
@@ -73,10 +84,3 @@ flutter:
       fonts:
         - asset: lib/data/fonts/AlibabaPuHuiTi-2-85-Bold.otf
           weight: 700
-    - family: Roboto-Regular
-      fonts:
-        - asset: lib/data/fonts/Roboto-Regular.ttf
-    - family: Roboto-Medium
-      fonts:
-        - asset: lib/data/fonts/Roboto-Medium.ttf
-          weight: 500

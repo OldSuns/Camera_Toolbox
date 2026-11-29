@@ -12,6 +12,16 @@
 
 ## 发布前检查
 
+Configure `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the repository's GitHub
+Actions secrets before tagging a release. Use the established signing key
+for the distribution channel. Android rejects in-place updates signed by a
+different key, including updates from previously debug-signed APKs.
+
+For a signed local Android build, set `ANDROID_KEYSTORE_PATH` to the absolute
+keystore path and provide the other three signing variables in the build
+environment. Build the release with `flutter build apk --release --split-per-abi`.
+
 1. 确认当前分支正确。
 
 ```powershell
@@ -136,7 +146,9 @@ Releases 页面：
 
 正常情况下，Release 会自动附带：
 
-- `Camera_Toolbox_Android_Release.apk`
+- `Camera_Toolbox_Android_arm64-v8a.apk`
+- `Camera_Toolbox_Android_armeabi-v7a.apk`
+- `Camera_Toolbox_Android_x86_64.apk`
 - `Camera_Toolbox_Windows_Release.zip`
 - `Camera_Toolbox_MacOS_Release.zip`
 

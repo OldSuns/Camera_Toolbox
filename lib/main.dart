@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
@@ -48,9 +49,9 @@ void main() async {
   final themeProvider = ThemeProvider();
   await themeProvider.initialize();
 
-  // 在后台启动缓存清理检查，不阻塞UI线程
-  final cacheService = CacheManagementService();
-  await cacheService.initialize();
+  WidgetsBinding.instance.addPostFrameCallback((_) {
+    unawaited(CacheManagementService().initialize());
+  });
 
   // 使用MultiProvider启动应用程序，以便在小部件树中提供各种服务。
   runApp(
@@ -94,13 +95,6 @@ class CameraToolboxApp extends StatelessWidget {
         return MaterialApp(
           title: '相机工具箱',
           debugShowCheckedModeBanner: false, // 隐藏调试横幅
-          builder: (context, child) {
-            final appChild = child ?? const SizedBox.shrink();
-            if (Platform.isWindows) {
-              return ExcludeSemantics(child: appChild);
-            }
-            return appChild;
-          },
           theme: themeProvider.lightTheme.copyWith(
             textTheme: themeProvider.lightTheme.textTheme.apply(
               fontFamily: fontFamily,

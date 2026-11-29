@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:data_table_2/data_table_2.dart';
 import 'package:provider/provider.dart';
 import 'package:file_picker/file_picker.dart';
+import '../../shared/widgets/batch_report.dart';
 import '../../shared/widgets/feature_page_layout.dart';
 import '../../shared/widgets/responsive_layout.dart';
 import 'image_compress_service.dart';
@@ -813,6 +814,9 @@ class _ImageCompressStatusBar extends StatelessWidget {
             bool isCompressing,
             double overallProgress,
             String statusMessage,
+            bool isCancelling,
+            bool hasFailures,
+            bool hasResults,
           })
         >((service) {
           return (
@@ -821,6 +825,11 @@ class _ImageCompressStatusBar extends StatelessWidget {
             isCompressing: service.isCompressing,
             overallProgress: service.overallProgress,
             statusMessage: service.statusMessage,
+            isCancelling: service.isCancelling,
+            hasFailures: service.hasFailures,
+            hasResults: service.selectedImages.any(
+              (image) => image.status != null,
+            ),
           );
         });
 
@@ -844,6 +853,47 @@ class _ImageCompressStatusBar extends StatelessWidget {
             ),
           ),
         ],
+        if (statusState.isCompressing)
+          TextButton(
+            onPressed: statusState.isCancelling
+                ? null
+                : context.read<ImageCompressService>().cancelCompression,
+            child: Text(statusState.isCancelling ? '正在取消' : '取消剩余任务'),
+          )
+        else if (statusState.hasResults)
+          Wrap(
+            spacing: 8,
+            children: [
+              if (statusState.hasFailures)
+                TextButton(
+                  onPressed: context.read<ImageCompressService>().retryFailed,
+                  child: const Text('重试失败项'),
+                ),
+              TextButton(
+                onPressed: () => saveBatchReport(
+                  context,
+                  'compression-report.txt',
+                  context.read<ImageCompressService>().selectedImages.map(
+                    (image) => (
+                      input: image.filePath,
+                      status: switch (image.status) {
+                        'completed' => '已保存',
+                        'skipped' => '已跳过',
+                        'error' => '失败',
+                        'cancelled' => '已取消',
+                        _ => '未处理',
+                      },
+                      output: image.status == 'completed'
+                          ? image.compressedFilePath
+                          : null,
+                      error: image.errorMessage,
+                    ),
+                  ),
+                ),
+                child: const Text('导出报告'),
+              ),
+            ],
+          ),
       ],
     );
   }
@@ -876,9 +926,6 @@ class _ImageCompressOptionsPanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isMobileOrMacOS =
-        Platform.isAndroid || Platform.isIOS || Platform.isMacOS;
-
     return ListView(
       children: [
         const Text('压缩选项', style: TextStyle(fontWeight: FontWeight.bold)),
@@ -915,7 +962,7 @@ class _ImageCompressOptionsPanel extends StatelessWidget {
           ),
           keyboardType: TextInputType.number,
         ),
-        if (!isMobileOrMacOS) ...[
+        if (!ImageCompressService.usesGalleryOutput) ...[
           const SizedBox(height: 24),
           const Text('输出', style: TextStyle(fontWeight: FontWeight.bold)),
           const SizedBox(height: 16),

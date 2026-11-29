@@ -9,6 +9,35 @@ import 'package:oldsun_camera_toolbox/src/features/image_compress/image_compress
 import 'package:oldsun_camera_toolbox/src/features/image_compress/image_compress_service.dart';
 
 void main() {
+  test('can cancel compression during its initial notification', () async {
+    final service = ImageCompressService();
+    addTearDown(service.dispose);
+    service.replaceSelectedImagesForTesting([
+      ImageFile(
+        name: 'not_started.jpg',
+        filePath: '/input/not_started.jpg',
+        sizeInBytes: 100,
+        width: 100,
+        height: 100,
+      ),
+    ]);
+    var cancelRequested = false;
+    service.addListener(() {
+      if (service.isCompressing && !cancelRequested) {
+        cancelRequested = true;
+        service.cancelCompression();
+      }
+    });
+
+    await service.startCompression(
+      CompressionConfig(quality: 90, outputToOriginalDir: true),
+    );
+
+    expect(cancelRequested, isTrue);
+    expect(service.isCompressing, isFalse);
+    expect(service.selectedImages.single.status, 'cancelled');
+  });
+
   test('compression results are matched by file path, not file name', () async {
     final service = ImageCompressService();
     addTearDown(service.dispose);

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
@@ -6,11 +7,13 @@ import '../../shared/widgets/adaptive_navigation.dart';
 import '../../shared/providers/navigation_provider.dart';
 import '../exif_reader/exif_reader_screen.dart';
 import '../local_picker/local_picker_screen.dart';
+import '../local_picker/local_picker_provider.dart';
 import '../quick_split/quick_split_screen.dart';
 import '../settings/settings_screen.dart';
 import '../about/about_screen.dart';
 import '../rename/rename_screen.dart';
 import '../photo_watermark/photo_watermark_screen.dart';
+import '../photo_watermark/photo_watermark_provider.dart';
 import '../image_compress/image_compress_screen.dart';
 
 /// 主页面框架
@@ -27,8 +30,25 @@ class _HomeScreenState extends State<HomeScreen>
   final Set<int> _visitedPages = {0};
 
   void _onDestinationSelected(int index) {
+    final navigation = context.read<NavigationProvider>();
+    final previous = AppPage.values[navigation.currentIndex];
+    final next = AppPage.values[index];
     _visitedPages.add(index);
-    Provider.of<NavigationProvider>(context, listen: false).setIndex(index);
+    navigation.setIndex(index);
+    if (previous != next) {
+      if (previous == AppPage.localPicker) {
+        unawaited(context.read<LocalPickerProvider>().releaseViewerImages());
+      }
+      if (previous == AppPage.photoWatermark) {
+        context.read<PhotoWatermarkProvider>().releaseTransientResources();
+      }
+      if (next == AppPage.photoWatermark) {
+        final provider = context.read<PhotoWatermarkProvider>();
+        if (provider.currentImage != null && provider.previewImage == null) {
+          unawaited(provider.generatePreviewManually());
+        }
+      }
+    }
     if (Platform.isWindows || Platform.isMacOS || Platform.isLinux) {
       // 从 AppPage 枚举动态获取标题，确保一致性
       windowManager.setTitle('相机工具箱 - ${AppPage.values[index].title}');

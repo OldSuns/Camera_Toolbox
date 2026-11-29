@@ -58,13 +58,9 @@ class _CacheManagementWidgetState extends State<CacheManagementWidget> {
     final localPickerProvider = context.read<LocalPickerProvider>();
     setState(() => _isClearing = true);
     try {
+      await localPickerProvider.clearMemoryCache();
       final success = await _cacheService.clearCache();
       if (success) {
-        try {
-          await localPickerProvider.clearMemoryCache();
-        } catch (e) {
-          debugPrint('Failed to clear LocalPickerProvider memory cache: $e');
-        }
         _showSuccessSnackBar('缓存清理完成');
         await _refreshStats();
       } else {

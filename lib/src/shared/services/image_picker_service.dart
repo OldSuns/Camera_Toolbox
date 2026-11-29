@@ -40,22 +40,10 @@ class ImagePickerService {
       return pickImageFromFile();
     }
     try {
-      // 首先检查和请求权限
-      final status = await Permission.photos.request();
-      if (status.isGranted || status.isLimited) {
-        final picker = ImagePicker();
-        final pickedFile = await picker.pickImage(
-          source: ImageSource.gallery,
-          imageQuality: 100,
-        );
-
-        if (pickedFile != null) {
-          return File(pickedFile.path);
-        }
-      } else {
-        throw Exception('相册权限被拒绝');
-      }
-      return null;
+      final pickedFile = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+      );
+      return pickedFile == null ? null : File(pickedFile.path);
     } catch (e) {
       throw Exception('无法访问相册: ${e.toString()}');
     }
@@ -68,19 +56,8 @@ class ImagePickerService {
       return file == null ? [] : [file];
     }
     try {
-      // 首先检查和请求权限
-      final status = await Permission.photos.request();
-      if (status.isGranted || status.isLimited) {
-        final picker = ImagePicker();
-        final pickedFiles = await picker.pickMultiImage(imageQuality: 100);
-
-        if (pickedFiles.isNotEmpty) {
-          return pickedFiles.map((file) => File(file.path)).toList();
-        }
-      } else {
-        throw Exception('相册权限被拒绝');
-      }
-      return [];
+      final pickedFiles = await ImagePicker().pickMultiImage();
+      return pickedFiles.map((file) => File(file.path)).toList();
     } catch (e) {
       throw Exception('无法访问相册: ${e.toString()}');
     }

@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:async';
 import 'package:path/path.dart' as path;
+import '../../shared/services/file_output.dart';
 import '../../shared/utils/conflict_action.dart';
 import 'quick_split_exception.dart';
 
@@ -50,16 +51,9 @@ class QuickSplitService {
 
     // 创建输出目录并预加载现有文件名
     final outputDir = Directory(outputDirectory);
-    final existingFiles = <String>{};
     try {
       if (!await outputDir.exists()) {
         await outputDir.create(recursive: true);
-      } else {
-        await for (final entity in outputDir.list(recursive: false)) {
-          if (entity is File) {
-            existingFiles.add(path.basename(entity.path));
-          }
-        }
       }
     } catch (e) {
       throw OutputDirectoryCreationException(outputDirectory);
@@ -70,6 +64,7 @@ class QuickSplitService {
     int copiedCount = 0;
     int skippedCount = 0;
     int renamedCount = 0;
+    final copiedSources = <String>{};
 
     for (final match in matches) {
       if (_isCancelled) {
@@ -79,59 +74,15 @@ class QuickSplitService {
       final fileName = path.basename(match.rawPath);
       final destPath = path.join(outputDirectory, fileName);
 
-      // 移除循环内的存在性检查，因为_matchRawFiles已经处理
-      // final rawFile = File(match.rawPath);
-      // final rawExists = await rawFile.exists();
-      // if (!rawExists) {
-      //   throw SourceFileNotFoundException(match.rawPath);
-      // }
-
-      // 处理文件冲突
-      final finalDestPath = await _handleFileConflict(
-        destPath,
-        conflictAction,
-        match.rawPath,
-        existingFiles, // 传递预加载的文件名集合
-      );
-
-      if (finalDestPath.isNotEmpty) {
-        if (_isSamePath(match.rawPath, finalDestPath)) {
-          skippedCount++;
-          processed++;
-          onProgress(processed, matches.length);
-          continue;
-        }
-
-        if (path.basename(finalDestPath) != fileName) {
-          renamedCount++;
-        }
-
-        // 如果是覆盖操作，先删除已存在的文件
-        if (conflictAction == ConflictAction.overwrite &&
-            await File(finalDestPath).exists()) {
-          try {
-            await File(finalDestPath).delete();
-          } catch (e) {
-            throw FileCopyException(
-              match.rawPath,
-              finalDestPath,
-              '删除已存在文件失败: $e',
-            );
-          }
-        }
-
-        await _copyFileWithProgress(match.rawPath, finalDestPath, (
-          copied,
-          total,
-        ) {
-          // 这里可以添加单个文件的进度
-        });
+      final finalDestPath = copiedSources.contains(match.rawPath)
+          ? null
+          : await _handleFileConflict(destPath, conflictAction);
+      if (finalDestPath != null &&
+          !await isSameFile(match.rawPath, finalDestPath)) {
+        await _copyFile(match.rawPath, finalDestPath, conflictAction);
         copiedCount++;
-        // 如果是重命名，需要将新文件名添加到集合中
-        if (conflictAction == ConflictAction.rename &&
-            !existingFiles.contains(path.basename(finalDestPath))) {
-          existingFiles.add(path.basename(finalDestPath));
-        }
+        copiedSources.add(match.rawPath);
+        if (path.basename(finalDestPath) != fileName) renamedCount++;
       } else {
         skippedCount++;
       }
@@ -242,16 +193,11 @@ class QuickSplitService {
   }
 
   /// 处理文件冲突
-  Future<String> _handleFileConflict(
+  Future<String?> _handleFileConflict(
     String destPath,
     ConflictAction action,
-    String sourcePath,
-    Set<String> existingFileNames, // 接收预加载的文件名集合
   ) async {
-    final fileName = path.basename(destPath);
-    final exists = existingFileNames.contains(fileName);
-
-    if (!exists) {
+    if (!await outputExists(destPath)) {
       return destPath;
     }
 
@@ -260,7 +206,7 @@ class QuickSplitService {
         return destPath;
 
       case ConflictAction.skip:
-        return '';
+        return null;
 
       case ConflictAction.rename:
         final dir = path.dirname(destPath);
@@ -272,17 +218,17 @@ class QuickSplitService {
         do {
           newFileName = '${name}_$counter$ext';
           counter++;
-        } while (existingFileNames.contains(newFileName));
+        } while (await outputExists(path.join(dir, newFileName)));
 
         return path.join(dir, newFileName);
     }
   }
 
   /// 带进度拷贝文件
-  Future<void> _copyFileWithProgress(
+  Future<void> _copyFile(
     String sourcePath,
     String destPath,
-    Function(int copied, int total) onProgress,
+    ConflictAction action,
   ) async {
     final sourceFile = File(sourcePath);
 
@@ -294,54 +240,31 @@ class QuickSplitService {
 
     final sourceSize = await sourceFile.length();
 
-    // 验证目标目录存在
-    final destDir = File(destPath).parent;
-    if (!await destDir.exists()) {
-      await destDir.create(recursive: true);
-    }
-
-    // 使用try-catch捕获具体的文件操作异常
     try {
-      final sourceStream = sourceFile.openRead();
-      final destFile = File(destPath).openWrite();
-
-      int bytesCopied = 0;
-      await for (final chunk in sourceStream) {
-        if (_isCancelled) break;
-
-        destFile.add(chunk);
-        bytesCopied += chunk.length;
-        onProgress(bytesCopied, sourceSize);
-        if (_perChunkDelay > Duration.zero) {
-          await Future.delayed(_perChunkDelay);
+      await withStagedOutput(destPath, (staged, destination) async {
+        final writer = await staged.open(mode: FileMode.write);
+        try {
+          await for (final chunk in sourceFile.openRead()) {
+            if (_isCancelled) throw QuickSplitCancelledException();
+            await writer.writeFrom(chunk);
+            if (_perChunkDelay > Duration.zero) {
+              await Future.delayed(_perChunkDelay);
+            }
+          }
+          await writer.flush();
+        } finally {
+          await writer.close();
         }
-      }
-
-      await destFile.close();
-
-      if (_isCancelled) {
-        final partialFile = File(destPath);
-        if (await partialFile.exists()) {
-          await partialFile.delete();
+        if (await staged.length() != sourceSize) {
+          throw FileCopyException(sourcePath, destPath, '文件大小不匹配');
         }
-        throw QuickSplitCancelledException();
-      }
-
-      // 验证目标文件已创建且大小正确
-      final destFileCheck = File(destPath);
-      final destExists = await destFileCheck.exists();
-      if (!destExists) {
-        throw FileCopyException(sourcePath, destPath, '目标文件未成功创建');
-      }
-
-      final destSize = await destFileCheck.length();
-      if (destSize != sourceSize) {
-        throw FileCopyException(
-          sourcePath,
-          destPath,
-          '文件大小不匹配: $destSize != $sourceSize',
+        if (_isCancelled) throw QuickSplitCancelledException();
+        await moveFile(
+          staged.path,
+          destination.path,
+          overwrite: action == ConflictAction.overwrite,
         );
-      }
+      });
     } on PathNotFoundException catch (e) {
       // 专门处理PathNotFoundException
       if (e.path == sourcePath) {
@@ -358,14 +281,6 @@ class QuickSplitService {
       // 处理其他异常
       throw FileCopyException(sourcePath, destPath, '未知错误: $e');
     }
-  }
-
-  bool _isSamePath(String firstPath, String secondPath) {
-    final normalizedFirst = path.normalize(firstPath);
-    final normalizedSecond = path.normalize(secondPath);
-    return Platform.isWindows
-        ? normalizedFirst.toLowerCase() == normalizedSecond.toLowerCase()
-        : normalizedFirst == normalizedSecond;
   }
 
   int _rawPriorityForExtension(String extension) {

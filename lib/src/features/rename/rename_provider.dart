@@ -96,6 +96,7 @@ class RenameProvider with ChangeNotifier {
   ExifMissingPolicy get exifMissingPolicy => _exifMissingPolicy;
 
   final Map<String, Map<String, String>> _exifData = {};
+  Future<void>? _exifBatch;
   final Map<String, Future<void>> _pendingExifLoads = {};
   bool get hasPendingExifLoads => _pendingExifLoads.isNotEmpty;
 
@@ -147,6 +148,9 @@ class RenameProvider with ChangeNotifier {
       index,
       (value) => _activeTabIndex = value,
     );
+    if (activeMode == RenameMode.exif) {
+      unawaited(_ensureExifReadyForCurrentFiles());
+    }
   }
 
   void setMergeSameName(bool value) {
@@ -209,7 +213,7 @@ class RenameProvider with ChangeNotifier {
     required bool notify,
   }) async {
     try {
-      final exif = await ExifService.readExifFromFile(filePath);
+      final exif = await ExifService.readMetadata(filePath);
       if (_addedFilePaths.contains(filePath)) {
         _exifData[filePath] = Map<String, String>.from(exif.translatedData);
       }
@@ -363,7 +367,7 @@ class RenameProvider with ChangeNotifier {
       if (filePaths == null) {
         return 0;
       }
-      return _ingestFilePaths(filePaths);
+      return await _ingestFilePaths(filePaths);
     } catch (error) {
       _issues.add(
         RenameIssue(
@@ -391,7 +395,7 @@ class RenameProvider with ChangeNotifier {
       final filePaths = await FileSelectorService.getFilesInDirectory(
         folderPath,
       );
-      return _ingestFilePaths(filePaths);
+      return await _ingestFilePaths(filePaths);
     } catch (error) {
       _issues.add(
         RenameIssue(
@@ -426,8 +430,8 @@ class RenameProvider with ChangeNotifier {
     _sortFiles();
     _refreshPreviewPlan();
 
-    for (final detail in newFileDetails) {
-      unawaited(loadExifData(detail.file, notify: true));
+    if (activeMode == RenameMode.exif) {
+      unawaited(_ensureExifReadyForCurrentFiles());
     }
     return existingFileCount;
   }
@@ -584,14 +588,34 @@ class RenameProvider with ChangeNotifier {
   }
 
   Future<void> _ensureExifReadyForCurrentFiles() async {
-    final futures = <Future<void>>[];
-    for (final file in _files) {
-      futures.add(loadExifData(file.file, notify: false));
+    while (_exifBatch != null) {
+      await _exifBatch!;
     }
-    if (futures.isEmpty) {
-      return;
+    final files = _files
+        .where((detail) => !_exifData.containsKey(detail.file.path))
+        .toList();
+    if (files.isEmpty) return;
+    final batch = _loadExifBatch(files);
+    _exifBatch = batch;
+    try {
+      await batch;
+    } finally {
+      if (identical(_exifBatch, batch)) _exifBatch = null;
     }
-    await Future.wait(futures);
+  }
+
+  Future<void> _loadExifBatch(List<FileDetail> files) async {
+    const parallelism = 4;
+    for (var start = 0; start < files.length; start += parallelism) {
+      await Future.wait(
+        files
+            .skip(start)
+            .take(parallelism)
+            .where((detail) => _addedFilePaths.contains(detail.file.path))
+            .map((detail) => loadExifData(detail.file, notify: false)),
+      );
+    }
+    if (activeMode == RenameMode.exif) _refreshPreviewPlan();
   }
 
   void _applyPathChanges(List<RenameActionLog> logs) {

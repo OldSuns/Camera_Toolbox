@@ -35,8 +35,12 @@ class CacheManagementService {
 
   /// 初始化服务
   Future<void> initialize() async {
-    _config = await CacheConfig.load();
-    await _checkAndCleanIfNeeded();
+    try {
+      _config = await CacheConfig.load();
+      await _checkAndCleanIfNeeded();
+    } catch (error) {
+      debugPrint('Cache initialization failed: $error');
+    }
   }
 
   /// 更新配置
@@ -63,16 +67,13 @@ class CacheManagementService {
       }
 
       // 计算磁盘缓存大小
-      final files = await cacheDir.list().toList();
       int totalSize = 0;
       int fileCount = 0;
 
-      for (final file in files) {
-        if (file is File) {
-          final stat = await file.stat();
-          totalSize += stat.size;
-          fileCount++;
-        }
+      await for (final file in _listCacheFiles(cacheDir)) {
+        final stat = await file.stat();
+        totalSize += stat.size;
+        fileCount++;
       }
 
       // 使用传入的 LocalPickerProvider 统计数据
@@ -99,24 +100,11 @@ class CacheManagementService {
   }
 
   /// 手动清理缓存
-  Future<bool> clearCache({
-    bool clearMemory = true,
-    bool clearDisk = true,
-  }) async {
+  Future<bool> clearCache() async {
     try {
-      if (clearDisk) {
-        await _clearDiskCache();
-      }
-
-      if (clearMemory) {
-        // 清理内存缓存需要通过 LocalPickerProvider 实例
-        // 这里我们只能标记需要清理，实际清理由 provider 处理
-      }
-
-      // 更新最后清理时间
-      final newConfig = _config.copyWith(lastCleanTime: DateTime.now());
-      await updateConfig(newConfig);
-
+      await _clearDiskCache();
+      _config = _config.copyWith(lastCleanTime: DateTime.now());
+      await _config.save();
       return true;
     } catch (e) {
       debugPrint('Error clearing cache: $e');
@@ -126,84 +114,46 @@ class CacheManagementService {
 
   /// 清理磁盘缓存
   Future<void> _clearDiskCache() async {
-    try {
-      final cacheDir = await _getCacheDirectory();
-      if (await cacheDir.exists()) {
-        await cacheDir.delete(recursive: true);
-        debugPrint('Thumbnail cache cleared.');
+    final cacheDir = await _getCacheDirectory();
+    if (!await cacheDir.exists()) return;
+    await for (final entity in cacheDir.list(followLinks: false)) {
+      if (entity is File) {
+        await entity.delete();
+      } else if (entity is Directory && _isStagingDirectory(entity)) {
+        final output = await _stagingFile(entity);
+        await output?.delete();
+        if (await entity.list(followLinks: false).isEmpty) {
+          await entity.delete();
+        }
       }
-    } catch (e) {
-      debugPrint('Error clearing thumbnail cache: $e');
+    }
+  }
+
+  bool _isStagingDirectory(Directory directory) =>
+      p.basename(directory.path).startsWith('.toolbox-');
+
+  Future<File?> _stagingFile(Directory directory) async {
+    final output = p.join(directory.path, 'output');
+    return await FileSystemEntity.type(output, followLinks: false) ==
+            FileSystemEntityType.file
+        ? File(output)
+        : null;
+  }
+
+  Stream<File> _listCacheFiles(Directory cacheDir) async* {
+    await for (final entity in cacheDir.list(followLinks: false)) {
+      if (entity is File) {
+        yield entity;
+      } else if (entity is Directory && _isStagingDirectory(entity)) {
+        final output = await _stagingFile(entity);
+        if (output != null) yield output;
+      }
     }
   }
 
   /// 根据配置检查并清理缓存（如果需要）
   Future<void> clearCacheIfNeeded() async {
-    switch (_config.autoClearStrategy) {
-      case CacheAutoClearStrategy.never:
-        return;
-
-      case CacheAutoClearStrategy.fileCountBased:
-        await _clearCacheIfNeededByCount();
-        break;
-
-      case CacheAutoClearStrategy.sizeBased:
-        await _clearCacheIfNeededBySize();
-        break;
-
-      case CacheAutoClearStrategy.daily:
-      case CacheAutoClearStrategy.weekly:
-      case CacheAutoClearStrategy.monthly:
-        // 这些策略由定时检查处理
-        break;
-    }
-  }
-
-  /// 根据文件数量限制清理缓存
-  Future<void> _clearCacheIfNeededByCount() async {
-    try {
-      final cacheDir = await _getCacheDirectory();
-      if (await cacheDir.exists()) {
-        final files = await cacheDir.list().toList();
-        final fileCount = files.whereType<File>().length;
-        if (fileCount >= _config.maxFileCount) {
-          await _clearDiskCache();
-          debugPrint(
-            'Cache file limit reached. Cleared $fileCount thumbnails.',
-          );
-        }
-      }
-    } catch (e) {
-      debugPrint('Error checking or clearing thumbnail cache by count: $e');
-    }
-  }
-
-  /// 根据大小限制清理缓存
-  Future<void> _clearCacheIfNeededBySize() async {
-    try {
-      final cacheDir = await _getCacheDirectory();
-      if (await cacheDir.exists()) {
-        final files = await cacheDir.list().toList();
-        int totalSize = 0;
-
-        for (final file in files) {
-          if (file is File) {
-            final stat = await file.stat();
-            totalSize += stat.size;
-          }
-        }
-
-        final totalSizeMB = totalSize / (1024 * 1024);
-        if (totalSizeMB >= _config.maxSizeMB) {
-          await _clearDiskCache();
-          debugPrint(
-            'Cache size limit reached. Cleared ${totalSizeMB.toStringAsFixed(1)}MB.',
-          );
-        }
-      }
-    } catch (e) {
-      debugPrint('Error checking or clearing thumbnail cache by size: $e');
-    }
+    await _checkAndCleanIfNeeded();
   }
 
   /// 检查是否需要自动清理
@@ -252,8 +202,7 @@ class CacheManagementService {
       final cacheDir = await _getCacheDirectory();
       if (!await cacheDir.exists()) return;
 
-      final files = await cacheDir.list().toList();
-      final fileCount = files.whereType<File>().length;
+      final fileCount = await _listCacheFiles(cacheDir).length;
 
       if (fileCount > _config.maxFileCount) {
         await clearCache();
@@ -269,14 +218,11 @@ class CacheManagementService {
       final cacheDir = await _getCacheDirectory();
       if (!await cacheDir.exists()) return;
 
-      final files = await cacheDir.list().toList();
       int totalSize = 0;
 
-      for (final file in files) {
-        if (file is File) {
-          final stat = await file.stat();
-          totalSize += stat.size;
-        }
+      await for (final file in _listCacheFiles(cacheDir)) {
+        final stat = await file.stat();
+        totalSize += stat.size;
       }
 
       final totalSizeMB = totalSize / (1024 * 1024);
@@ -300,23 +246,18 @@ class CacheManagementService {
       final cacheDir = await _getCacheDirectory();
       if (!await cacheDir.exists()) return;
 
-      final files = await cacheDir
-          .list()
-          .where((f) => f is File)
-          .cast<File>()
-          .toList();
+      final files = <(File, DateTime)>[];
+      await for (final entity in cacheDir.list(followLinks: false)) {
+        if (entity is File) files.add((entity, (await entity.stat()).modified));
+      }
       if (files.length <= keepRecentCount) return;
 
       // 按修改时间排序，保留最新的文件
-      files.sort((a, b) {
-        final aTime = a.statSync().modified;
-        final bTime = b.statSync().modified;
-        return bTime.compareTo(aTime); // 降序，最新的在前
-      });
+      files.sort((first, second) => second.$2.compareTo(first.$2));
 
       // 删除旧文件
       final filesToDelete = files.skip(keepRecentCount);
-      for (final file in filesToDelete) {
+      for (final (file, _) in filesToDelete) {
         try {
           await file.delete();
         } catch (e) {

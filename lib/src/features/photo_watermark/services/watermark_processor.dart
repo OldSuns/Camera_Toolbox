@@ -58,6 +58,14 @@ class _ContentPositions {
 
 /// 水印处理器基类
 abstract class WatermarkProcessor {
+  Future<ui.Image> rasterize(ui.Picture picture, int width, int height) async {
+    try {
+      return await picture.toImage(width, height);
+    } finally {
+      picture.dispose();
+    }
+  }
+
   final WatermarkConfig config;
 
   WatermarkProcessor(this.config);
@@ -88,8 +96,11 @@ abstract class WatermarkProcessor {
     try {
       final ByteData data = await rootBundle.load(logoPath);
       final codec = await ui.instantiateImageCodec(data.buffer.asUint8List());
-      final frame = await codec.getNextFrame();
-      return frame.image;
+      try {
+        return (await codec.getNextFrame()).image;
+      } finally {
+        codec.dispose();
+      }
     } catch (e) {
       // Failed to load logo: $e
       return null;
@@ -122,7 +133,7 @@ abstract class WatermarkProcessor {
         Paint()..color = Colors.transparent,
       );
       final picture = recorder.endRecording();
-      return await picture.toImage(1, 1);
+      return rasterize(picture, 1, 1);
     }
 
     // 创建文本画笔，一次性配置所有属性
@@ -156,9 +167,10 @@ abstract class WatermarkProcessor {
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     textPainter.paint(canvas, Offset.zero);
+    textPainter.dispose();
     final picture = recorder.endRecording();
 
-    return await picture.toImage(width, height);
+    return rasterize(picture, width, height);
   }
 
   /// 合并图像（垂直或水平）- 优化版本
@@ -260,7 +272,7 @@ abstract class WatermarkProcessor {
     }
 
     final picture = recorder.endRecording();
-    return await picture.toImage(totalWidth, totalHeight);
+    return rasterize(picture, totalWidth, totalHeight);
   }
 
   /// 添加边框
@@ -304,7 +316,7 @@ abstract class WatermarkProcessor {
     if (width <= 0 || height <= 0) {
       throw ArgumentError('边框图像尺寸无效');
     }
-    return await picture.toImage(width, height);
+    return rasterize(picture, width, height);
   }
 
   /// 添加阴影
@@ -358,7 +370,7 @@ abstract class WatermarkProcessor {
     if (width <= 0 || height <= 0) {
       throw ArgumentError('阴影图像尺寸无效');
     }
-    return await picture.toImage(width, height);
+    return rasterize(picture, width, height);
   }
 
   /// 缩放图像
@@ -426,7 +438,7 @@ abstract class WatermarkProcessor {
     if (targetWidth <= 0 || targetHeight <= 0) {
       throw ArgumentError('缩放图像尺寸无效');
     }
-    return await picture.toImage(targetWidth, targetHeight);
+    return rasterize(picture, targetWidth, targetHeight);
   }
 
   /// 创建模糊背景
@@ -463,7 +475,7 @@ abstract class WatermarkProcessor {
     if (image.width <= 0 || image.height <= 0) {
       throw ArgumentError('模糊背景图像尺寸无效');
     }
-    return await picture.toImage(image.width, image.height);
+    return rasterize(picture, image.width, image.height);
   }
 
   /// 获取字体样式
@@ -498,7 +510,7 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
     canvas.drawImage(image, Offset(0, y), Paint());
 
     final picture = recorder.endRecording();
-    return await picture.toImage(image.width, targetHeight);
+    return rasterize(picture, image.width, targetHeight);
   }
 
   @override
@@ -520,29 +532,36 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
         : Future.value(null);
 
     // 等待所有异步操作完成
-    final results = await Future.wait([textImagesFuture, logoFuture]);
+    final results = await Future.wait(
+      [textImagesFuture, logoFuture],
+      cleanUp: (value) {
+        if (value is _TextImages) _cleanupResources(value, null);
+        if (value is ui.Image) value.dispose();
+      },
+    );
     final textImages = results[0] as _TextImages;
     final logo = results[1] as ui.Image?;
 
     // 一次性创建水印条，避免多次Canvas操作
-    final watermark = await _createWatermarkStrip(
-      container,
-      dimensions,
-      textImages,
-      logo,
-    );
-
-    // 合并原图和水印
-    final result = await _combineImageAndWatermark(
-      container,
-      watermark,
-      dimensions,
-    );
-
-    // 清理中间资源
-    _cleanupResources(textImages, logo);
-
-    return result;
+    try {
+      final watermark = await _createWatermarkStrip(
+        container,
+        dimensions,
+        textImages,
+        logo,
+      );
+      try {
+        return await _combineImageAndWatermark(
+          container,
+          watermark,
+          dimensions,
+        );
+      } finally {
+        watermark.dispose();
+      }
+    } finally {
+      _cleanupResources(textImages, logo);
+    }
   }
 
   /// 计算所有尺寸参数
@@ -632,7 +651,10 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
       ),
     ];
 
-    final results = await Future.wait(futures);
+    final results = await Future.wait(
+      futures,
+      cleanUp: (image) => image.dispose(),
+    );
 
     // 并行合并左右文字
     final mergeFutures = [
@@ -650,7 +672,18 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
       ),
     ];
 
-    final mergedResults = await Future.wait(mergeFutures);
+    final List<ui.Image> mergedResults;
+    try {
+      mergedResults = await Future.wait(
+        mergeFutures,
+        cleanUp: (image) => image.dispose(),
+      );
+    } catch (_) {
+      for (final image in results) {
+        image.dispose();
+      }
+      rethrow;
+    }
 
     // 统一高度
     final maxHeight = math.max(
@@ -661,7 +694,23 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
       padImage(mergedResults[0], maxHeight),
       padImage(mergedResults[1], maxHeight),
     ];
-    final paddedResults = await Future.wait(paddedFutures);
+    final List<ui.Image> paddedResults;
+    try {
+      paddedResults = await Future.wait(
+        paddedFutures,
+        cleanUp: (image) {
+          if (!mergedResults.contains(image)) image.dispose();
+        },
+      );
+    } catch (_) {
+      for (final image in [...results, ...mergedResults]) {
+        image.dispose();
+      }
+      rethrow;
+    }
+    for (final image in mergedResults) {
+      if (!paddedResults.contains(image)) image.dispose();
+    }
 
     return _TextImages(
       leftTop: results[0],
@@ -715,7 +764,8 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
     await _drawWatermarkContent(canvas, dimensions, textImages, logo);
 
     final picture = recorder.endRecording();
-    return await picture.toImage(
+    return rasterize(
+      picture,
       dimensions.watermarkWidth,
       dimensions.watermarkHeight.toInt(),
     );
@@ -984,27 +1034,25 @@ class NormalWatermarkProcessor extends WatermarkProcessor {
     );
 
     final picture = recorder.endRecording();
-    var result = await picture.toImage(container.width, finalHeight);
+    var result = await rasterize(picture, container.width, finalHeight);
 
-    // 优先添加阴影（如果启用）
-    if (config.shadowEnabled) {
-      final shadowSource = result;
-      result = await addShadow(result);
-      shadowSource.dispose();
+    try {
+      if (config.shadowEnabled) {
+        final source = result;
+        result = await addShadow(source);
+        source.dispose();
+      }
+      if (config.whiteMarginEnabled) {
+        final borderWidth = container.width * config.whiteMarginWidth / 100;
+        final source = result;
+        result = await addBorder(source, borderWidth, config.backgroundColor);
+        source.dispose();
+      }
+      return result;
+    } catch (_) {
+      result.dispose();
+      rethrow;
     }
-
-    // 再添加白边（如果启用），这样阴影就会在白边内部
-    if (config.whiteMarginEnabled) {
-      final borderWidth = container.width * config.whiteMarginWidth / 100;
-      final borderSource = result;
-      result = await addBorder(result, borderWidth, config.backgroundColor);
-      borderSource.dispose();
-    }
-
-    // 释放水印图像
-    watermark.dispose();
-
-    return result;
   }
 
   /// 清理资源
@@ -1059,75 +1107,74 @@ class BackgroundBlurWithBorderProcessor extends WatermarkProcessor {
         : 0.18;
     final blurSigma = 35.0;
 
-    // 先生成带水印的前景图像
-    final normalProcessor = NormalWatermarkProcessor(config);
-    final watermarkedImage = await normalProcessor.process(container);
+    final watermarkedImage = await NormalWatermarkProcessor(
+      config,
+    ).process(container);
+    final ui.Image imageWithBorder;
+    try {
+      final borderWidth =
+          config.whiteMarginWidth *
+          math.min(watermarkedImage.width, watermarkedImage.height) /
+          256;
+      imageWithBorder = await addBorder(
+        watermarkedImage,
+        borderWidth,
+        Colors.white,
+      );
+    } finally {
+      watermarkedImage.dispose();
+    }
 
-    // 计算白边宽度
-    final borderWidth =
-        config.whiteMarginWidth *
-        math.min(watermarkedImage.width, watermarkedImage.height) /
-        256;
+    try {
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      final paint = Paint()
+        ..imageFilter = ui.ImageFilter.blur(
+          sigmaX: blurSigma,
+          sigmaY: blurSigma,
+        );
+      canvas.drawImage(container.originalImage, Offset.zero, paint);
+      final blurredImage = await rasterize(
+        recorder.endRecording(),
+        container.width,
+        container.height,
+      );
 
-    // 给带水印的图像添加白色边框
-    final imageWithBorder = await addBorder(
-      watermarkedImage,
-      borderWidth,
-      Colors.white,
-    );
+      final newWidth = (imageWithBorder.width * (1 + paddingPercent)).toInt();
+      final newHeight = (imageWithBorder.height * (1 + paddingPercent)).toInt();
+      final ui.Image scaledBackground;
+      try {
+        scaledBackground = await resizeImage(blurredImage, newWidth, newHeight);
+      } finally {
+        blurredImage.dispose();
+      }
 
-    // 创建模糊背景 - 使用原始图像
-    final recorder = ui.PictureRecorder();
-    final canvas = Canvas(recorder);
-    final paint = Paint()
-      ..imageFilter = ui.ImageFilter.blur(sigmaX: blurSigma, sigmaY: blurSigma);
-    canvas.drawImage(container.originalImage, Offset.zero, paint);
-
-    final blurredPicture = recorder.endRecording();
-    final blurredImage = await blurredPicture.toImage(
-      container.width,
-      container.height,
-    );
-
-    // 计算新尺寸（基于带边框的图像）
-    final newWidth = (imageWithBorder.width * (1 + paddingPercent)).toInt();
-    final newHeight = (imageWithBorder.height * (1 + paddingPercent)).toInt();
-
-    // 缩放模糊背景到新尺寸
-    final scaledBackground = await resizeImage(
-      blurredImage,
-      newWidth,
-      newHeight,
-    );
-
-    // 创建最终图像
-    final finalRecorder = ui.PictureRecorder();
-    final finalCanvas = Canvas(finalRecorder);
-
-    // 绘制缩放后的模糊背景
-    finalCanvas.drawImage(scaledBackground, Offset.zero, Paint());
-
-    // 添加白色遮罩层（10%不透明度）
-    finalCanvas.drawRect(
-      Rect.fromLTWH(0, 0, newWidth.toDouble(), newHeight.toDouble()),
-      Paint()..color = Colors.white.withValues(alpha: 0.1),
-    );
-
-    // 绘制带白框的水印图（居中）
-    final offsetX = (newWidth - imageWithBorder.width) / 2;
-    final offsetY = (newHeight - imageWithBorder.height) / 2;
-    finalCanvas.drawImage(imageWithBorder, Offset(offsetX, offsetY), Paint());
-
-    final finalPicture = finalRecorder.endRecording();
-    final result = await finalPicture.toImage(newWidth, newHeight);
-
-    // 清理资源
-    watermarkedImage.dispose();
-    imageWithBorder.dispose();
-    blurredImage.dispose();
-    scaledBackground.dispose();
-
-    return result;
+      try {
+        final finalRecorder = ui.PictureRecorder();
+        final finalCanvas = Canvas(finalRecorder);
+        finalCanvas.drawImage(scaledBackground, Offset.zero, Paint());
+        finalCanvas.drawRect(
+          Rect.fromLTWH(0, 0, newWidth.toDouble(), newHeight.toDouble()),
+          Paint()..color = Colors.white.withValues(alpha: 0.1),
+        );
+        final offsetX = (newWidth - imageWithBorder.width) / 2;
+        final offsetY = (newHeight - imageWithBorder.height) / 2;
+        finalCanvas.drawImage(
+          imageWithBorder,
+          Offset(offsetX, offsetY),
+          Paint(),
+        );
+        return await rasterize(
+          finalRecorder.endRecording(),
+          newWidth,
+          newHeight,
+        );
+      } finally {
+        scaledBackground.dispose();
+      }
+    } finally {
+      imageWithBorder.dispose();
+    }
   }
 }
 

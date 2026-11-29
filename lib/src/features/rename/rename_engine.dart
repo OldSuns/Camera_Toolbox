@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:intl/intl.dart';
 import 'package:path/path.dart' as path;
+import '../../shared/services/file_output.dart';
 
 import 'rename_models.dart';
 import 'replace_rule.dart';
@@ -387,7 +388,7 @@ class RenameEngine {
         if (movingSources.contains(targetNorm)) {
           return false;
         }
-        return File(draft.targetPath).existsSync();
+        return _pathExistsSync(draft.targetPath);
       });
       if (exists) {
         _applyConflictOutcome(
@@ -401,6 +402,44 @@ class RenameEngine {
             targetPath: draft.targetPath,
           ),
         );
+      }
+    }
+
+    if (convertToSkip) {
+      final byTarget = <String, List<_PlanDraft>>{};
+      final blocked = <String>[];
+      for (final draft in renameDrafts) {
+        if (draft.action == RenamePlanAction.rename) {
+          byTarget
+              .putIfAbsent(
+                _normalizePath(draft.targetPath, isWindowsLike),
+                () => [],
+              )
+              .add(draft);
+        } else {
+          blocked.add(
+            _normalizePath(draft.fileDetail.file.path, isWindowsLike),
+          );
+        }
+      }
+      for (var index = 0; index < blocked.length; index++) {
+        for (final draft
+            in byTarget.remove(blocked[index]) ?? const <_PlanDraft>[]) {
+          _applyConflictOutcome(
+            draft,
+            convertToSkip: true,
+            issue: RenameIssue(
+              severity: RenameIssueSeverity.error,
+              code: 'selected_target_occupied',
+              message: '目标名称已被当前列表中未移动的文件占用',
+              sourcePath: draft.fileDetail.file.path,
+              targetPath: draft.targetPath,
+            ),
+          );
+          blocked.add(
+            _normalizePath(draft.fileDetail.file.path, isWindowsLike),
+          );
+        }
       }
     }
   }
@@ -1002,12 +1041,12 @@ class RenameEngine {
 
     try {
       for (final stage in stages) {
-        await File(stage.sourcePath).rename(stage.temporaryPath);
+        await moveFile(stage.sourcePath, stage.temporaryPath);
         tempRenamed.add(stage);
       }
 
       for (final stage in stages) {
-        await File(stage.temporaryPath).rename(stage.targetPath);
+        await moveFile(stage.temporaryPath, stage.targetPath);
         finalized.add(stage);
       }
     } on FileSystemException catch (error) {
@@ -1060,13 +1099,14 @@ class RenameEngine {
     required List<_RenameStage> finalized,
   }) async {
     final issues = <RenameIssue>[];
-    final finalizedTemps = finalized
+    final unrestoredTemps = finalized
         .map((stage) => stage.temporaryPath)
         .toSet();
 
     for (final stage in finalized.reversed) {
       try {
-        await File(stage.targetPath).rename(stage.sourcePath);
+        await moveFile(stage.targetPath, stage.temporaryPath);
+        unrestoredTemps.remove(stage.temporaryPath);
       } catch (error) {
         issues.add(
           RenameIssue(
@@ -1074,18 +1114,18 @@ class RenameEngine {
             code: 'rollback_finalized_failed',
             message: '回滚最终文件失败: $error',
             sourcePath: stage.targetPath,
-            targetPath: stage.sourcePath,
+            targetPath: stage.temporaryPath,
           ),
         );
       }
     }
 
     for (final stage in tempRenamed.reversed) {
-      if (finalizedTemps.contains(stage.temporaryPath)) {
+      if (unrestoredTemps.contains(stage.temporaryPath)) {
         continue;
       }
       try {
-        await File(stage.temporaryPath).rename(stage.sourcePath);
+        await moveFile(stage.temporaryPath, stage.sourcePath);
       } catch (error) {
         issues.add(
           RenameIssue(
@@ -1117,7 +1157,7 @@ class RenameEngine {
         '.__camera_toolbox_tmp_${DateTime.now().microsecondsSinceEpoch}_$counter$extension',
       );
       final normalized = _normalizePath(candidate, isWindowsLike);
-      if (!reserved.contains(normalized) && !File(candidate).existsSync()) {
+      if (!reserved.contains(normalized) && !_pathExistsSync(candidate)) {
         reserved.add(normalized);
         return candidate;
       }
@@ -1154,7 +1194,7 @@ class RenameEngine {
     }
     return existingCache.putIfAbsent(
       candidateNorm,
-      () => File(candidatePath).existsSync(),
+      () => _pathExistsSync(candidatePath),
     );
   }
 
@@ -1165,9 +1205,13 @@ class RenameEngine {
   }
 
   static String _normalizePath(String filePath, bool isWindowsLike) {
-    final normalized = path.normalize(filePath);
+    final normalized = path.normalize(path.absolute(filePath));
     return isWindowsLike ? normalized.toLowerCase() : normalized;
   }
+
+  static bool _pathExistsSync(String filePath) =>
+      FileSystemEntity.typeSync(filePath, followLinks: false) !=
+      FileSystemEntityType.notFound;
 
   static bool _isCaseOnlyRename(
     String sourcePath,
