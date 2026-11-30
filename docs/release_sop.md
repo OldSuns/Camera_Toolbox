@@ -12,15 +12,14 @@
 
 ## 发布前检查
 
-Configure `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the repository's GitHub
-Actions secrets before tagging a release. Use the established signing key
-for the distribution channel. Android rejects in-place updates signed by a
-different key, including updates from previously debug-signed APKs.
+GitHub Actions builds release APKs with the Android debug key. A new runner
+can generate a different debug key. Android requires the same signing key
+for in-place updates.
 
-For a signed local Android build, set `ANDROID_KEYSTORE_PATH` to the absolute
-keystore path and provide the other three signing variables in the build
-environment. Build the release with `flutter build apk --release --split-per-abi`.
+To use a custom key for a local Android build, set `ANDROID_KEYSTORE_PATH`
+to the absolute keystore path and provide `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` in the build environment.
+Build the release with `flutter build apk --release --split-per-abi`.
 
 1. 确认当前分支正确。
 

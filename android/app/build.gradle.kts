@@ -31,6 +31,9 @@ android {
         versionName = flutter.versionName
     }
 
+    val releaseBuildType = buildTypes.getByName("release")
+    releaseBuildType.signingConfig = signingConfigs.getByName("debug")
+
     val releaseKeystore = System.getenv("ANDROID_KEYSTORE_PATH")
     if (!releaseKeystore.isNullOrBlank()) {
         val releaseSigning = signingConfigs.create("upload") {
@@ -39,7 +42,7 @@ android {
             keyAlias = requireNotNull(System.getenv("ANDROID_KEY_ALIAS"))
             keyPassword = requireNotNull(System.getenv("ANDROID_KEY_PASSWORD"))
         }
-        buildTypes.getByName("release").signingConfig = releaseSigning
+        releaseBuildType.signingConfig = releaseSigning
     }
 }
 
